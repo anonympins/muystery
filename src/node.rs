@@ -29,6 +29,8 @@ const TRUST_INCREMENT: f32 = 0.5;
 const SUSPICION_INCREMENT: f32 = 1.5;
 const MAX_GOSSIP_FANOUT: usize = 5;
 const MAX_DISCOVERY_DEPTH: u8 = 3;
+const MAX_ACTIVE_PEERS: usize = 60;
+const MIN_CONFIDENT_TRUST: f32 = 2.0;
 
 #[derive(Clone)]
 pub struct NodeState {
@@ -193,6 +195,47 @@ async fn handle_handshake(
     let normalized_endpoint = payload.endpoint.trim_end_matches('/').to_string();
     let session_token = Uuid::new_v4().to_string();
     let mut peers = state.peers.write().await;
+
+    // Contrôle de saturation : protection contre l'explosion du nombre de pairs
+    if !peers.contains_key(&payload.id) && peers.len() >= MAX_ACTIVE_PEERS {
+        // Recherche d'un pair non-confidentiel (faible confiance) à évincer
+        let evictable_id = peers
+            .iter()
+            .filter(|(_, info)| info.reputation.trust < MIN_CONFIDENT_TRUST)
+            .min_by(|a, b| {
+                a.1.reputation.trust
+                    .partial_cmp(&b.1.reputation.trust)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.1.reputation.last_seen.cmp(&b.1.reputation.last_seen))
+            })
+            .map(|(id, _)| *id);
+
+        if let Some(to_evict) = evictable_id {
+            peers.remove(&to_evict);
+            warn!(evicted_peer_id = %to_evict, "Capacité maximale atteinte : éviction d'un pair peu fiable");
+        } else {
+            // La table est remplie de confident ones : redirection du pair vers d'autres nœuds
+            let redirect_endpoints: Vec<String> = peers
+                .values()
+                .filter(|p| p.endpoint != state.self_endpoint && p.reputation.suspicion < MAX_SUSPICION_THRESHOLD)
+                .take(MAX_GOSSIP_FANOUT)
+                .map(|p| p.endpoint.clone())
+                .collect();
+            drop(peers);
+
+            warn!(peer_id = %payload.id, "Table saturée de pairs de confiance : redirection");
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(HandshakeResponse {
+                    id: state.id,
+                    accepted: false,
+                    known_peers: redirect_endpoints,
+                    auth_token: None,
+                }),
+            );
+        }
+    }
+
     let entry = peers.entry(payload.id).or_insert_with(|| PeerInfo {
         id: payload.id,
         endpoint: normalized_endpoint.clone(),
@@ -367,8 +410,8 @@ async fn background_maintenance_loop(
     }
 
     let mut interval = tokio::time::interval_at(
-        tokio::time::Instant::now() + Duration::from_secs(5),
-        Duration::from_secs(5),
+        tokio::time::Instant::now() + Duration::from_secs(15),
+        Duration::from_secs(15),
     );
     let mut cycle: u64 = 0;
     loop {
@@ -698,6 +741,19 @@ fn connect_to_peer(
                     // Découverte récursive bornée par la profondeur
                     for peer_endpoint in peers_to_discover {
                         tokio::spawn(connect_to_peer(state.clone(), peer_endpoint, depth - 1));
+                    }
+                }
+            }
+        }
+        Ok(res) if res.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => {
+            if let Ok(body) = res.json::<HandshakeResponse>().await {
+                info!(%target_endpoint, count = body.known_peers.len(), "Nœud saturé : exploitation des pairs redirigés");
+                if depth > 0 {
+                    for peer_endpoint in body.known_peers.into_iter().take(MAX_GOSSIP_FANOUT) {
+                        let ep = peer_endpoint.trim_end_matches('/').to_string();
+                        if !ep.is_empty() && !is_self_endpoint(&state.self_endpoint, &ep) {
+                            tokio::spawn(connect_to_peer(state.clone(), ep, depth - 1));
+                        }
                     }
                 }
             }
