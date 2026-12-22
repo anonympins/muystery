@@ -1,6 +1,6 @@
 use crate::model::{
-    DirectMessage, HandshakeRequest, HandshakeResponse, OutgoingMessageRequest, PeerInfo,
-    PeerReputation, PingRequest,
+    DirectMessage, HandshakeRequest, HandshakeResponse, NetworkStats, OutgoingMessageRequest,
+    PeerInfo, PeerReputation, PingRequest,
 };
 use axum::{
     extract::State,
@@ -29,7 +29,7 @@ const TRUST_INCREMENT: f32 = 0.5;
 const SUSPICION_INCREMENT: f32 = 1.5;
 const MAX_GOSSIP_FANOUT: usize = 5;
 const MAX_DISCOVERY_DEPTH: u8 = 3;
-const MAX_ACTIVE_PEERS: usize = 60;
+const MAX_ACTIVE_PEERS: usize = 200;
 const MIN_CONFIDENT_TRUST: f32 = 2.0;
 
 #[derive(Clone)]
@@ -38,6 +38,7 @@ pub struct NodeState {
     pub self_endpoint: String,
     pub peers: Arc<RwLock<HashMap<Uuid, PeerInfo>>>,
     pub in_flight: Arc<std::sync::Mutex<HashSet<String>>>,
+    pub seen_messages: Arc<std::sync::Mutex<HashSet<Uuid>>>,
     pub http_client: reqwest::Client,
 }
 
@@ -124,6 +125,7 @@ impl P2pNode {
             self_endpoint: resolved_endpoint.trim_end_matches('/').to_string(),
             peers: Arc::new(RwLock::new(HashMap::new())),
             in_flight: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            seen_messages: Arc::new(std::sync::Mutex::new(HashSet::new())),
             http_client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(3))
                 .connect_timeout(Duration::from_secs(2))
@@ -146,6 +148,7 @@ impl P2pNode {
             .route("/ping", post(handle_ping))
             .route("/message", post(handle_message))
             .route("/peers", get(handle_get_peers))
+            .route("/stats", get(handle_stats))
             .route("/broadcast", post(handle_broadcast))
             .layer(axum::middleware::from_fn(move |req: axum::extract::Request, next: axum::middleware::Next| {
                 let alt_svc = format!("h3=\":{port}\"; ma=2592000");
@@ -320,6 +323,20 @@ async fn handle_message(
     State(state): State<NodeState>,
     Json(msg): Json<DirectMessage>,
 ) -> StatusCode {
+    // Déduplication des messages pour prévenir les boucles de relayage
+    {
+        let mut seen = match state.seen_messages.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if !seen.insert(msg.id) {
+            return StatusCode::OK;
+        }
+        if seen.len() > 10_000 {
+            seen.clear();
+        }
+    }
+
     let mut peers = state.peers.write().await;
     if let Some(peer) = peers.get_mut(&msg.sender_id) {
         if peer.reputation.suspicion >= MAX_SUSPICION_THRESHOLD {
@@ -334,6 +351,7 @@ async fn handle_message(
         info!(
             sender_id = %msg.sender_id,
             message_id = %msg.id,
+            channel = %msg.channel,
             content = %msg.content,
             "Message reçu et validé"
         );
@@ -349,6 +367,28 @@ async fn handle_get_peers(State(state): State<NodeState>) -> Json<Vec<PeerInfo>>
     Json(peers.values().cloned().collect())
 }
 
+async fn handle_stats(State(state): State<NodeState>) -> Json<NetworkStats> {
+    let peers = state.peers.read().await;
+    let active_peers = peers
+        .values()
+        .filter(|p| p.reputation.suspicion < MAX_SUSPICION_THRESHOLD)
+        .count();
+    let total_known = peers.len();
+    let estimated_network_size = if active_peers == 0 {
+        1
+    } else {
+        (active_peers * MAX_GOSSIP_FANOUT).max(total_known + 1)
+    };
+
+    Json(NetworkStats {
+        node_id: state.id,
+        active_peers,
+        total_known_endpoints: total_known,
+        estimated_network_size,
+        timestamp: Utc::now(),
+    })
+}
+
 async fn handle_broadcast(
     State(state): State<NodeState>,
     Json(payload): Json<OutgoingMessageRequest>,
@@ -358,6 +398,7 @@ async fn handle_broadcast(
         peers
             .iter()
             .filter(|(_, p)| p.reputation.suspicion < MAX_SUSPICION_THRESHOLD)
+            .take(MAX_GOSSIP_FANOUT)
             .map(|(id, p)| (*id, p.endpoint.clone(), p.outgoing_token.clone()))
             .collect()
     };
@@ -366,13 +407,16 @@ async fn handle_broadcast(
     let client = state.http_client.clone();
     let my_id = state.id;
     let content = payload.content;
+    let channel = payload.channel;
 
     let results = stream::iter(peers_snapshot)
         .map(|(id, endpoint, token)| {
             let client = client.clone();
+            let ch = channel.clone();
             let msg = DirectMessage {
                 id: Uuid::new_v4(),
                 sender_id: my_id,
+                channel: ch,
                 content: content.clone(),
                 timestamp: Utc::now(),
                 auth_token: token,
@@ -416,10 +460,13 @@ async fn background_maintenance_loop(
     let mut cycle: u64 = 0;
     loop {
         interval.tick().await;
+        let now = Utc::now();
         let peers_snapshot: Vec<(Uuid, String, Option<String>)> = {
             let peers = state.peers.read().await;
             peers
                 .iter()
+                // Piggybacking : seuls les pairs inactifs depuis plus de 15s sont testés
+                .filter(|(_, info)| (now - info.reputation.last_seen).num_seconds() >= 15)
                 .map(|(id, info)| (*id, info.endpoint.clone(), info.outgoing_token.clone()))
                 .collect()
         };

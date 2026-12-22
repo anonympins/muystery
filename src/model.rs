@@ -60,14 +60,22 @@ pub struct PingRequest {
 pub struct DirectMessage {
     pub id: Uuid,
     pub sender_id: Uuid,
+    #[serde(default = "default_channel")]
+    pub channel: String,
     pub content: serde_json::Value,
     pub timestamp: DateTime<Utc>,
     #[serde(default)]
     pub auth_token: Option<String>,
 }
 
+fn default_channel() -> String {
+    "general".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OutgoingMessageRequest {
+    #[serde(default = "default_channel")]
+    pub channel: String,
     pub content: serde_json::Value,
 }
 
@@ -103,4 +111,13 @@ pub struct DispatchSummary {
     pub total_targets: usize,
     pub succeeded: usize,
     pub failed: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetworkStats {
+    pub node_id: Uuid,
+    pub active_peers: usize,
+    pub total_known_endpoints: usize,
+    pub estimated_network_size: usize,
+    pub timestamp: DateTime<Utc>,
 }
