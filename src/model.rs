@@ -1,0 +1,60 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerReputation {
+    pub trust: f32,
+    pub suspicion: f32,
+    pub last_seen: DateTime<Utc>,
+    pub interactions_count: u64,
+}
+
+impl Default for PeerReputation {
+    fn default() -> Self {
+        Self {
+            trust: 1.0,
+            suspicion: 0.0,
+            last_seen: Utc::now(),
+            interactions_count: 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerInfo {
+    pub id: Uuid,
+    pub endpoint: String,
+    pub reputation: PeerReputation,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HandshakeRequest {
+    pub id: Uuid,
+    pub endpoint: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HandshakeResponse {
+    pub id: Uuid,
+    pub accepted: bool,
+    pub known_peers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PingRequest {
+    pub id: Uuid,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectMessage {
+    pub id: Uuid,
+    pub sender_id: Uuid,
+    pub content: serde_json::Value,
+    pub timestamp: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutgoingMessageRequest {
+    pub content: serde_json::Value,
+}
