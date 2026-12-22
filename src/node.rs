@@ -8,6 +8,8 @@ use axum::{
     Json, Router,
 };
 use chrono::Utc;
+use http::header::ALT_SVC;
+use http::HeaderValue;
 use futures::stream::{self, StreamExt};
 use std::{
     collections::{HashMap, HashSet},
@@ -41,6 +43,8 @@ impl P2pNode {
         public_endpoint: Option<String>,
         mut bootstrap_peers: Vec<String>,
         cache_file: Option<String>,
+        cert_path: Option<String>,
+        key_path: Option<String>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let (listener, local_addr) = match addr {
             Some(specified) => {
@@ -64,7 +68,7 @@ impl P2pNode {
                             "Port 8080 occupé, attribution automatique d'un port disponible"
                         );
                         if bootstrap_peers.is_empty() {
-                            bootstrap_peers.push("http://127.0.0.1:8080".to_string());
+                            bootstrap_peers.push("https://127.0.0.1:8080".to_string());
                         }
                         (listener, local_addr)
                     }
@@ -79,8 +83,11 @@ impl P2pNode {
             } else {
                 local_addr.ip().to_string()
             };
-            format!("http://{host}:{}", local_addr.port())
+            format!("https://{host}:{}", local_addr.port())
         });
+
+        let (rustls_config, cert_pem, key_pem) =
+            resolve_or_generate_tls_config(cert_path, key_path, &local_addr).await?;
 
         let cache_path = cache_file.unwrap_or_else(|| format!("peers_cache_{}.json", local_addr.port()));
 
@@ -89,12 +96,17 @@ impl P2pNode {
 
         let initial_seeds = load_cached_seeds(&cache_path, &resolved_endpoint, bootstrap_peers).await;
 
+        let quic_config = create_quic_server_config(&cert_pem, &key_pem)?;
+        let quic_endpoint = quinn::Endpoint::server(quic_config, local_addr)?;
+        info!(listen_addr = %local_addr, "Serveur HTTP/3 et QUIC initialisé sur UDP");
+
         let state = NodeState {
             id: Uuid::new_v4(),
             self_endpoint: resolved_endpoint.trim_end_matches('/').to_string(),
             peers: Arc::new(RwLock::new(HashMap::new())),
             http_client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(3))
+                .danger_accept_invalid_certs(true)
                 .tcp_keepalive(Duration::from_secs(60))
                 .build()?,
         };
@@ -103,20 +115,52 @@ impl P2pNode {
         let background_state = state.clone();
         let background_cache_path = cache_path.clone();
         tokio::spawn(async move {
+            discover_local_machine_nodes(&background_state).await;
             background_maintenance_loop(background_state, initial_seeds, background_cache_path).await;
         });
 
+        let port = local_addr.port();
         let app = Router::new()
             .route("/handshake", post(handle_handshake))
             .route("/ping", post(handle_ping))
             .route("/message", post(handle_message))
             .route("/peers", get(handle_get_peers))
+            .layer(axum::middleware::from_fn(move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let alt_svc = format!("h3=\":{port}\"; ma=2592000");
+                async move {
+                    let mut res = next.run(req).await;
+                    if let Ok(val) = HeaderValue::from_str(&alt_svc) {
+                        res.headers_mut().insert(ALT_SVC, val);
+                    }
+                    res
+                }
+            }))
             .with_state(state.clone());
 
-        info!(node_id = %state.id, listen_addr = %local_addr, endpoint = %state.self_endpoint, "Nœud P2P démarré");
-        let serve_res = axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown_signal())
-            .await;
+        let quic_app = app.clone();
+        let quic_server_endpoint = quic_endpoint.clone();
+        tokio::spawn(async move {
+            run_quic_http3_server(quic_server_endpoint, quic_app).await;
+        });
+
+        info!(node_id = %state.id, listen_addr = %local_addr, endpoint = %state.self_endpoint, "Nœud P2P démarré en HTTPS/TLS");
+        let std_listener = listener.into_std()?;
+        std_listener.set_nonblocking(true)?;
+
+        let handle = axum_server::Handle::new();
+        let shutdown_handle = handle.clone();
+        let quic_shutdown_endpoint = quic_endpoint.clone();
+        tokio::spawn(async move {
+            shutdown_signal().await;
+            shutdown_handle.graceful_shutdown(Some(Duration::from_secs(2)));
+            quic_shutdown_endpoint.close(0u32.into(), b"shutdown");
+        });
+
+        let server = axum_server::from_tcp_rustls(std_listener, rustls_config)?
+            .handle(handle);
+        let serve_res = server.serve(app.into_make_service()).await;
+
+        info!("Arrêt du nœud, nettoyage du cache local");
         let _ = tokio::fs::remove_file(&cache_path).await;
         serve_res?;
         Ok(())
@@ -324,20 +368,168 @@ async fn background_maintenance_loop(
     }
 }
 
+async fn resolve_or_generate_tls_config(
+    cert_path: Option<String>,
+    key_path: Option<String>,
+    local_addr: &SocketAddr,
+) -> Result<(axum_server::tls_rustls::RustlsConfig, Vec<u8>, Vec<u8>), Box<dyn std::error::Error>> {
+    if let (Some(cert), Some(key)) = (cert_path, key_path) {
+        info!(%cert, %key, "Chargement du certificat TLS existant");
+        let cert_pem = tokio::fs::read(&cert).await?;
+        let key_pem = tokio::fs::read(&key).await?;
+        let config = axum_server::tls_rustls::RustlsConfig::from_pem(cert_pem.clone(), key_pem.clone()).await?;
+        return Ok((config, cert_pem, key_pem));
+    }
+
+    info!("Aucun certificat fourni : génération automatique d'un certificat auto-signé");
+    let mut subject_alt_names = vec![
+        "localhost".to_string(),
+        "127.0.0.1".to_string(),
+        local_addr.ip().to_string(),
+    ];
+    subject_alt_names.dedup();
+
+    let cert = rcgen::generate_simple_self_signed(subject_alt_names)?;
+    let cert_pem = cert.cert.pem().into_bytes();
+    let key_pem = cert.signing_key.serialize_pem().into_bytes();
+
+    let config = axum_server::tls_rustls::RustlsConfig::from_pem(
+        cert_pem.clone(),
+        key_pem.clone(),
+    )
+    .await?;
+
+    Ok((config, cert_pem, key_pem))
+}
+
+fn normalize_endpoint(endpoint: &str) -> String {
+    let trimmed = endpoint.trim_end_matches('/');
+    if let Some(rest) = trimmed.strip_prefix("http://") {
+        format!("https://{rest}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn is_self_endpoint(self_endpoint: &str, target_endpoint: &str) -> bool {
+    let norm_self = normalize_endpoint(self_endpoint);
+    let norm_target = normalize_endpoint(target_endpoint);
+    if norm_self == norm_target {
+        return true;
+    }
+    if let (Ok(u1), Ok(u2)) = (reqwest::Url::parse(&norm_self), reqwest::Url::parse(&norm_target)) {
+        return u1.host_str() == u2.host_str() && u1.port() == u2.port();
+    }
+    false
+}
+
+fn create_quic_server_config(
+    cert_pem: &[u8],
+    key_pem: &[u8],
+) -> Result<quinn::ServerConfig, Box<dyn std::error::Error>> {
+    let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
+        rustls_pemfile::certs(&mut &cert_pem[..])
+            .collect::<Result<Vec<_>, _>>()?;
+    let key = rustls_pemfile::private_key(&mut &key_pem[..])?
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "Clé privée introuvable"))?;
+
+    let mut quic_tls_config = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)?;
+    quic_tls_config.alpn_protocols = vec![b"h3".to_vec()];
+
+    let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(Arc::new(quic_tls_config))?;
+    let quic_config = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
+    Ok(quic_config)
+}
+
+async fn run_quic_http3_server(endpoint: quinn::Endpoint, app: Router) {
+    while let Some(incoming) = endpoint.accept().await {
+        let app = app.clone();
+        tokio::spawn(async move {
+            match incoming.await {
+                Ok(conn) => {
+                    match h3::server::Connection::new(h3_quinn::Connection::new(conn)).await {
+                        Ok(h3_conn) => {
+                            handle_h3_connection(h3_conn, app).await;
+                        }
+                        Err(err) => {
+                            tracing::debug!(%err, "Erreur d'initialisation de connexion HTTP/3");
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!(%err, "Échec de poignée de main QUIC");
+                }
+            }
+        });
+    }
+}
+
+async fn handle_h3_connection(
+    mut h3_conn: h3::server::Connection<h3_quinn::Connection, bytes::Bytes>,
+    app: Router,
+) {
+    while let Ok(Some(resolver)) = h3_conn.accept().await {
+        let app = app.clone();
+        tokio::spawn(async move {
+            let (req, mut stream) = match resolver.resolve_request().await {
+                Ok(pair) => pair,
+                Err(err) => {
+                    tracing::debug!(%err, "Erreur lors de la résolution de la requête HTTP/3");
+                    return;
+                }
+            };
+
+            let (parts, _) = req.into_parts();
+            let mut body_bytes = bytes::BytesMut::new();
+            while let Ok(Some(mut chunk)) = stream.recv_data().await {
+                use bytes::Buf;
+                while chunk.has_remaining() {
+                    let slice = chunk.copy_to_bytes(chunk.remaining());
+                    body_bytes.extend_from_slice(&slice);
+                }
+            }
+
+            let axum_req = http::Request::from_parts(parts, axum::body::Body::from(body_bytes.freeze()));
+            let axum_res = match tower::ServiceExt::oneshot(app, axum_req).await {
+                Ok(res) => res,
+                Err(_) => return,
+            };
+
+            let (res_parts, res_body) = axum_res.into_parts();
+            let h3_res = http::Response::from_parts(res_parts, ());
+
+            if stream.send_response(h3_res).await.is_ok() {
+                use http_body_util::BodyExt;
+                let mut body = res_body;
+                while let Some(Ok(frame)) = body.frame().await {
+                    if let Some(data) = frame.data_ref() {
+                        if stream.send_data(data.clone()).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                let _ = stream.finish().await;
+            }
+        });
+    }
+}
+
 fn connect_to_peer(
     state: NodeState,
     target_endpoint: String,
 ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
     Box::pin(async move {
-    let normalized_target = target_endpoint.trim_end_matches('/');
-    if normalized_target.is_empty() || normalized_target == state.self_endpoint {
+    let normalized_target = normalize_endpoint(&target_endpoint);
+    if normalized_target.is_empty() || is_self_endpoint(&state.self_endpoint, &normalized_target) {
         return;
     }
 
     // Évite d'initier une négociation si le pair est déjà connu
     {
         let peers = state.peers.read().await;
-        if peers.values().any(|p| p.endpoint == normalized_target) {
+        if peers.values().any(|p| normalize_endpoint(&p.endpoint) == normalized_target) {
             return;
         }
     }
@@ -394,10 +586,6 @@ fn connect_to_peer(
         Ok(res) => warn!(status = %res.status(), %target_endpoint, "Négociation refusée"),
         Err(err) => {
             warn!(%err, %target_endpoint, "Impossible de joindre le pair");
-            if let Some(port) = extract_local_port(normalized_target) {
-                let stale_cache = format!("peers_cache_{port}.json");
-                let _ = tokio::fs::remove_file(&stale_cache).await;
-            }
         }
     }
     })
@@ -434,7 +622,11 @@ async fn load_cached_seeds(
     self_endpoint: &str,
     bootstrap_peers: Vec<String>,
 ) -> Vec<String> {
-    let mut seed_set: HashSet<String> = bootstrap_peers.into_iter().collect();
+    let mut seed_set: HashSet<String> = bootstrap_peers
+        .into_iter()
+        .map(|ep| normalize_endpoint(&ep))
+        .filter(|ep| !is_self_endpoint(self_endpoint, ep))
+        .collect();
 
     // Découverte des instances locales actives via leurs balises de présence
     if let Ok(mut dir) = tokio::fs::read_dir(".").await {
@@ -444,8 +636,8 @@ async fn load_cached_seeds(
                 if let Ok(content) = tokio::fs::read_to_string(entry.path()).await {
                     if let Ok(cached) = serde_json::from_str::<Vec<String>>(&content) {
                         for ep in cached {
-                            let normalized = ep.trim_end_matches('/').to_string();
-                            if !normalized.is_empty() && normalized != self_endpoint {
+                            let normalized = normalize_endpoint(&ep);
+                            if !normalized.is_empty() && !is_self_endpoint(self_endpoint, &normalized) {
                                 seed_set.insert(normalized);
                             }
                         }
@@ -459,8 +651,8 @@ async fn load_cached_seeds(
         if let Ok(cached_seeds) = serde_json::from_str::<Vec<String>>(&content) {
             info!(count = cached_seeds.len(), %cache_file, "Seeds restaurées depuis le cache local");
             for seed in cached_seeds {
-                let normalized = seed.trim_end_matches('/').to_string();
-                if !normalized.is_empty() && normalized != self_endpoint {
+                let normalized = normalize_endpoint(&seed);
+                if !normalized.is_empty() && !is_self_endpoint(self_endpoint, &normalized) {
                     seed_set.insert(normalized);
                 }
             }
@@ -474,20 +666,11 @@ async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-fn extract_local_port(endpoint: &str) -> Option<u16> {
-    let url = reqwest::Url::parse(endpoint).ok()?;
-    if url.host_str() == Some("127.0.0.1") || url.host_str() == Some("localhost") {
-        url.port()
-    } else {
-        None
-    }
-}
-
 async fn discover_local_machine_nodes(state: &NodeState) {
     if let Ok(mut dir) = tokio::fs::read_dir(".").await {
         let known_endpoints: HashSet<String> = {
             let peers = state.peers.read().await;
-            peers.values().map(|p| p.endpoint.clone()).collect()
+            peers.values().map(|p| normalize_endpoint(&p.endpoint)).collect()
         };
 
         while let Ok(Some(entry)) = dir.next_entry().await {
@@ -496,9 +679,9 @@ async fn discover_local_machine_nodes(state: &NodeState) {
                 if let Ok(content) = tokio::fs::read_to_string(entry.path()).await {
                     if let Ok(endpoints) = serde_json::from_str::<Vec<String>>(&content) {
                         for ep in endpoints {
-                            let normalized = ep.trim_end_matches('/').to_string();
+                            let normalized = normalize_endpoint(&ep);
                             if !normalized.is_empty()
-                                && normalized != state.self_endpoint
+                                && !is_self_endpoint(&state.self_endpoint, &normalized)
                                 && !known_endpoints.contains(&normalized)
                             {
                                 tokio::spawn(connect_to_peer(state.clone(), normalized));

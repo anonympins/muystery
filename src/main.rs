@@ -21,10 +21,19 @@ struct Cli {
 
     #[arg(long)]
     cache_file: Option<String>,
+
+    #[arg(long)]
+    cert: Option<String>,
+
+    #[arg(long)]
+    key: Option<String>,
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Enregistre ring comme fournisseur cryptographique par défaut pour le processus
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -38,6 +47,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cli.public_endpoint,
         cli.bootstrap,
         cli.cache_file,
+        cli.cert,
+        cli.key,
     )
     .await?;
 
