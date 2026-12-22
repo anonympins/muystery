@@ -58,3 +58,37 @@ pub struct DirectMessage {
 pub struct OutgoingMessageRequest {
     pub content: serde_json::Value,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HubPeerInfo {
+    pub id: Uuid,
+    pub endpoint: String,
+    pub last_seen: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegisterRequest {
+    pub id: Uuid,
+    pub endpoint: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HeartbeatRequest {
+    pub id: Uuid,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MessagePayload {
+    pub id: Uuid,
+    pub sender_id: Uuid,
+    pub target_id: Option<Uuid>,
+    pub content: serde_json::Value,
+    pub timestamp: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DispatchSummary {
+    pub total_targets: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+}

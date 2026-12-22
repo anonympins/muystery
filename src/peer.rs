@@ -26,6 +26,8 @@ impl PeerNode {
             self_endpoint,
             http_client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(5))
+                .http2_prior_knowledge()
+                .tcp_keepalive(Duration::from_secs(60))
                 .build()?,
         });
 

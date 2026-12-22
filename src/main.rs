@@ -1,5 +1,7 @@
+pub mod hub;
 mod model;
 mod node;
+pub mod peer;
 
 use clap::Parser;
 use std::net::SocketAddr;

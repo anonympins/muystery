@@ -1,4 +1,4 @@
-use crate::model::{DispatchSummary, HeartbeatRequest, MessagePayload, PeerInfo, RegisterRequest};
+use crate::model::{DispatchSummary, HeartbeatRequest, HubPeerInfo, MessagePayload, RegisterRequest};
 use axum::{
     extract::State,
     http::StatusCode,
@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 #[derive(Clone)]
 pub struct HubState {
-    pub peers: Arc<RwLock<HashMap<Uuid, PeerInfo>>>,
+    pub peers: Arc<RwLock<HashMap<Uuid, HubPeerInfo>>>,
     pub http_client: reqwest::Client,
     pub heartbeat_timeout_secs: i64,
 }
@@ -32,6 +32,8 @@ impl Hub {
             peers: Arc::new(RwLock::new(HashMap::new())),
             http_client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(3))
+                .http2_prior_knowledge()
+                .tcp_keepalive(Duration::from_secs(60))
                 .build()?,
             heartbeat_timeout_secs: timeout_secs as i64,
         };
@@ -71,9 +73,9 @@ impl Hub {
 async fn register_peer(
     State(state): State<HubState>,
     Json(payload): Json<RegisterRequest>,
-) -> (StatusCode, Json<PeerInfo>) {
+) -> (StatusCode, Json<HubPeerInfo>) {
     let mut peers = state.peers.write().await;
-    let info = PeerInfo {
+    let info = HubPeerInfo {
         id: payload.id,
         endpoint: payload.endpoint.trim_end_matches('/').to_string(),
         last_seen: Utc::now(),
@@ -96,7 +98,7 @@ async fn peer_heartbeat(
     }
 }
 
-async fn list_peers(State(state): State<HubState>) -> Json<Vec<PeerInfo>> {
+async fn list_peers(State(state): State<HubState>) -> Json<Vec<HubPeerInfo>> {
     let peers = state.peers.read().await;
     Json(peers.values().cloned().collect())
 }
