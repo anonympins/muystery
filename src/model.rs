@@ -26,12 +26,18 @@ pub struct PeerInfo {
     pub id: Uuid,
     pub endpoint: String,
     pub reputation: PeerReputation,
+    #[serde(default)]
+    pub outgoing_token: Option<String>,
+    #[serde(default)]
+    pub incoming_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HandshakeRequest {
     pub id: Uuid,
     pub endpoint: String,
+    #[serde(default)]
+    pub auth_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,11 +45,15 @@ pub struct HandshakeResponse {
     pub id: Uuid,
     pub accepted: bool,
     pub known_peers: Vec<String>,
+    #[serde(default)]
+    pub auth_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PingRequest {
     pub id: Uuid,
+    #[serde(default)]
+    pub auth_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,6 +62,8 @@ pub struct DirectMessage {
     pub sender_id: Uuid,
     pub content: serde_json::Value,
     pub timestamp: DateTime<Utc>,
+    #[serde(default)]
+    pub auth_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

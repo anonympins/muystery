@@ -1,5 +1,6 @@
 use crate::model::{
-    DirectMessage, HandshakeRequest, HandshakeResponse, PeerInfo, PeerReputation, PingRequest,
+    DirectMessage, HandshakeRequest, HandshakeResponse, OutgoingMessageRequest, PeerInfo,
+    PeerReputation, PingRequest,
 };
 use axum::{
     extract::State,
@@ -26,16 +27,32 @@ use uuid::Uuid;
 const MAX_SUSPICION_THRESHOLD: f32 = 5.0;
 const TRUST_INCREMENT: f32 = 0.5;
 const SUSPICION_INCREMENT: f32 = 1.5;
+const MAX_GOSSIP_FANOUT: usize = 5;
+const MAX_DISCOVERY_DEPTH: u8 = 3;
 
 #[derive(Clone)]
 pub struct NodeState {
     pub id: Uuid,
     pub self_endpoint: String,
     pub peers: Arc<RwLock<HashMap<Uuid, PeerInfo>>>,
+    pub in_flight: Arc<std::sync::Mutex<HashSet<String>>>,
     pub http_client: reqwest::Client,
 }
 
 pub struct P2pNode;
+
+struct InFlightGuard {
+    in_flight: Arc<std::sync::Mutex<HashSet<String>>>,
+    target: String,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.in_flight.lock() {
+            set.remove(&self.target);
+        }
+    }
+}
 
 impl P2pNode {
     pub async fn run(
@@ -46,22 +63,22 @@ impl P2pNode {
         cert_path: Option<String>,
         key_path: Option<String>,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let (listener, local_addr) = match addr {
+        let (std_listener, local_addr) = match addr {
             Some(specified) => {
-                let listener = tokio::net::TcpListener::bind(specified).await?;
+                let listener = std::net::TcpListener::bind(specified)?;
                 let local_addr = listener.local_addr()?;
                 (listener, local_addr)
             }
             None => {
                 let default_addr: SocketAddr = "127.0.0.1:8080".parse()?;
-                match tokio::net::TcpListener::bind(default_addr).await {
+                match std::net::TcpListener::bind(default_addr) {
                     Ok(listener) => {
                         let local_addr = listener.local_addr()?;
                         (listener, local_addr)
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
                         let fallback_addr: SocketAddr = "127.0.0.1:0".parse()?;
-                        let listener = tokio::net::TcpListener::bind(fallback_addr).await?;
+                        let listener = std::net::TcpListener::bind(fallback_addr)?;
                         let local_addr = listener.local_addr()?;
                         warn!(
                             fallback_port = local_addr.port(),
@@ -104,8 +121,10 @@ impl P2pNode {
             id: Uuid::new_v4(),
             self_endpoint: resolved_endpoint.trim_end_matches('/').to_string(),
             peers: Arc::new(RwLock::new(HashMap::new())),
+            in_flight: Arc::new(std::sync::Mutex::new(HashSet::new())),
             http_client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(3))
+                .connect_timeout(Duration::from_secs(2))
                 .danger_accept_invalid_certs(true)
                 .tcp_keepalive(Duration::from_secs(60))
                 .build()?,
@@ -125,6 +144,7 @@ impl P2pNode {
             .route("/ping", post(handle_ping))
             .route("/message", post(handle_message))
             .route("/peers", get(handle_get_peers))
+            .route("/broadcast", post(handle_broadcast))
             .layer(axum::middleware::from_fn(move |req: axum::extract::Request, next: axum::middleware::Next| {
                 let alt_svc = format!("h3=\":{port}\"; ma=2592000");
                 async move {
@@ -144,7 +164,6 @@ impl P2pNode {
         });
 
         info!(node_id = %state.id, listen_addr = %local_addr, endpoint = %state.self_endpoint, "Nœud P2P démarré en HTTPS/TLS");
-        let std_listener = listener.into_std()?;
         std_listener.set_nonblocking(true)?;
 
         let handle = axum_server::Handle::new();
@@ -172,6 +191,7 @@ async fn handle_handshake(
     Json(payload): Json<HandshakeRequest>,
 ) -> (StatusCode, Json<HandshakeResponse>) {
     let normalized_endpoint = payload.endpoint.trim_end_matches('/').to_string();
+    let session_token = Uuid::new_v4().to_string();
     let mut peers = state.peers.write().await;
     let entry = peers.entry(payload.id).or_insert_with(|| PeerInfo {
         id: payload.id,
@@ -182,9 +202,15 @@ async fn handle_handshake(
             last_seen: Utc::now(),
             interactions_count: 0,
         },
+        outgoing_token: payload.auth_token.clone(),
+        incoming_token: Some(session_token.clone()),
     });
 
     entry.endpoint = normalized_endpoint;
+    if payload.auth_token.is_some() {
+        entry.outgoing_token = payload.auth_token;
+    }
+    entry.incoming_token = Some(session_token.clone());
     if entry.reputation.suspicion >= MAX_SUSPICION_THRESHOLD {
         warn!(peer_id = %payload.id, "Négociation refusée : pair suspect");
         return (
@@ -193,6 +219,7 @@ async fn handle_handshake(
                 id: state.id,
                 accepted: false,
                 known_peers: vec![],
+                auth_token: None,
             }),
         );
     }
@@ -208,8 +235,10 @@ async fn handle_handshake(
                 && p.endpoint != state.self_endpoint
                 && p.reputation.suspicion < MAX_SUSPICION_THRESHOLD
         })
+        .take(10)
         .map(|p| p.endpoint.clone())
         .collect();
+    drop(peers);
 
     info!(peer_id = %payload.id, trust = current_trust, "Poignée de main acceptée");
     (
@@ -218,6 +247,7 @@ async fn handle_handshake(
             id: state.id,
             accepted: true,
             known_peers: known_endpoints,
+            auth_token: Some(session_token),
         }),
     )
 }
@@ -227,6 +257,10 @@ async fn handle_ping(State(state): State<NodeState>, Json(payload): Json<PingReq
     if let Some(peer) = peers.get_mut(&payload.id) {
         if peer.reputation.suspicion >= MAX_SUSPICION_THRESHOLD {
             return StatusCode::FORBIDDEN;
+        }
+        if peer.incoming_token.is_some() && peer.incoming_token != payload.auth_token {
+            warn!(peer_id = %payload.id, "Ping rejeté : jeton d'authentification invalide");
+            return StatusCode::UNAUTHORIZED;
         }
         peer.reputation.last_seen = Utc::now();
         peer.reputation.trust += 0.1;
@@ -249,6 +283,10 @@ async fn handle_message(
             warn!(sender_id = %msg.sender_id, "Message rejeté : expéditeur suspect");
             return StatusCode::FORBIDDEN;
         }
+        if peer.incoming_token.is_some() && peer.incoming_token != msg.auth_token {
+            warn!(sender_id = %msg.sender_id, "Message rejeté : jeton d'authentification invalide");
+            return StatusCode::UNAUTHORIZED;
+        }
         peer.reputation.trust += TRUST_INCREMENT;
         info!(
             sender_id = %msg.sender_id,
@@ -268,6 +306,56 @@ async fn handle_get_peers(State(state): State<NodeState>) -> Json<Vec<PeerInfo>>
     Json(peers.values().cloned().collect())
 }
 
+async fn handle_broadcast(
+    State(state): State<NodeState>,
+    Json(payload): Json<OutgoingMessageRequest>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let peers_snapshot: Vec<(Uuid, String, Option<String>)> = {
+        let peers = state.peers.read().await;
+        peers
+            .iter()
+            .filter(|(_, p)| p.reputation.suspicion < MAX_SUSPICION_THRESHOLD)
+            .map(|(id, p)| (*id, p.endpoint.clone(), p.outgoing_token.clone()))
+            .collect()
+    };
+
+    let total = peers_snapshot.len();
+    let client = state.http_client.clone();
+    let my_id = state.id;
+    let content = payload.content;
+
+    let results = stream::iter(peers_snapshot)
+        .map(|(id, endpoint, token)| {
+            let client = client.clone();
+            let msg = DirectMessage {
+                id: Uuid::new_v4(),
+                sender_id: my_id,
+                content: content.clone(),
+                timestamp: Utc::now(),
+                auth_token: token,
+            };
+            async move {
+                let url = format!("{}/message", endpoint);
+                match client.post(&url).json(&msg).send().await {
+                    Ok(res) if res.status().is_success() => Ok(id),
+                    _ => Err(id),
+                }
+            }
+        })
+        .buffer_unordered(16)
+        .collect::<Vec<Result<Uuid, Uuid>>>()
+        .await;
+
+    let delivered = results.iter().filter(|r| r.is_ok()).count();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "total_recipients": total,
+            "delivered": delivered,
+        })),
+    )
+}
+
 async fn background_maintenance_loop(
     state: NodeState,
     bootstrap_peers: Vec<String>,
@@ -275,7 +363,7 @@ async fn background_maintenance_loop(
 ) {
     // Phase initiale de raccordement aux nœuds d'amorce
     for endpoint in &bootstrap_peers {
-        tokio::spawn(connect_to_peer(state.clone(), endpoint.clone()));
+        tokio::spawn(connect_to_peer(state.clone(), endpoint.clone(), MAX_DISCOVERY_DEPTH));
     }
 
     let mut interval = tokio::time::interval_at(
@@ -285,60 +373,73 @@ async fn background_maintenance_loop(
     let mut cycle: u64 = 0;
     loop {
         interval.tick().await;
-        let peers_snapshot: Vec<(Uuid, String)> = {
+        let peers_snapshot: Vec<(Uuid, String, Option<String>)> = {
             let peers = state.peers.read().await;
-            peers.iter().map(|(id, info)| (*id, info.endpoint.clone())).collect()
+            peers
+                .iter()
+                .map(|(id, info)| (*id, info.endpoint.clone(), info.outgoing_token.clone()))
+                .collect()
         };
 
         // Envoi concurrent des pings avec mise à jour du score de suspicion
         let client = state.http_client.clone();
         let my_id = state.id;
 
-        stream::iter(peers_snapshot)
-            .for_each_concurrent(16, |(id, endpoint)| {
+        let ping_results = stream::iter(peers_snapshot)
+            .map(|(id, endpoint, token)| {
                 let client = client.clone();
-                let state = state.clone();
                 async move {
                     let ping_url = format!("{}/ping", endpoint);
-                    let ping_body = PingRequest { id: my_id };
+                    let ping_body = PingRequest {
+                        id: my_id,
+                        auth_token: token,
+                    };
                     let success = match client.post(&ping_url).json(&ping_body).send().await {
                         Ok(res) => res.status().is_success(),
                         Err(_) => false,
                     };
-
-                    let mut peers = state.peers.write().await;
-                    if let Some(peer) = peers.get_mut(&id) {
-                        if success {
-                            peer.reputation.last_seen = Utc::now();
-                        } else {
-                            peer.reputation.suspicion += SUSPICION_INCREMENT;
-                            warn!(
-                                peer_id = %id,
-                                suspicion = peer.reputation.suspicion,
-                                "Échec du ping, niveau de suspicion augmenté"
-                            );
-                        }
-                    }
+                    (id, success)
                 }
             })
+            .buffer_unordered(16)
+            .collect::<Vec<(Uuid, bool)>>()
             .await;
 
-        // Purge des nœuds dont le niveau de suspicion dépasse le double du seuil maximal
-        let mut peers = state.peers.write().await;
-        peers.retain(|id, info| {
-            let keep = info.reputation.suspicion < (MAX_SUSPICION_THRESHOLD * 2.0);
-            if !keep {
-                error!(peer_id = %id, "Pair banni et retiré du réseau");
+        {
+            let mut peers = state.peers.write().await;
+            for (id, success) in ping_results {
+                if let Some(peer) = peers.get_mut(&id) {
+                    if success {
+                        peer.reputation.last_seen = Utc::now();
+                    } else {
+                        peer.reputation.suspicion += SUSPICION_INCREMENT;
+                        warn!(
+                            peer_id = %id,
+                            suspicion = peer.reputation.suspicion,
+                            "Échec du ping, niveau de suspicion augmenté"
+                        );
+                    }
+                }
             }
-            keep
-        });
+        }
 
-        // Sauvegarde des pairs sains pour servir de seeds au prochain redémarrage
-        let healthy_endpoints: Vec<String> = peers
-            .values()
-            .filter(|p| p.reputation.suspicion < MAX_SUSPICION_THRESHOLD)
-            .map(|p| p.endpoint.clone())
-            .collect();
+        // Purge des nœuds dont le niveau de suspicion dépasse le double du seuil maximal
+        let healthy_endpoints: Vec<String> = {
+            let mut peers = state.peers.write().await;
+            peers.retain(|id, info| {
+                let keep = info.reputation.suspicion < (MAX_SUSPICION_THRESHOLD * 2.0);
+                if !keep {
+                    error!(peer_id = %id, "Pair banni et retiré du réseau");
+                }
+                keep
+            });
+
+            peers
+                .values()
+                .filter(|p| p.reputation.suspicion < MAX_SUSPICION_THRESHOLD)
+                .map(|p| p.endpoint.clone())
+                .collect()
+        };
 
         // Maintien de notre présence dans le cache local partagé
         let mut local_presence = healthy_endpoints.clone();
@@ -362,7 +463,7 @@ async fn background_maintenance_loop(
         // Rétablissement automatique si le nœud est totalement isolé
         if healthy_endpoints.is_empty() {
             for endpoint in &bootstrap_peers {
-                tokio::spawn(connect_to_peer(state.clone(), endpoint.clone()));
+                tokio::spawn(connect_to_peer(state.clone(), endpoint.clone(), MAX_DISCOVERY_DEPTH));
             }
         }
     }
@@ -519,14 +620,15 @@ async fn handle_h3_connection(
 fn connect_to_peer(
     state: NodeState,
     target_endpoint: String,
+    depth: u8,
 ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
     Box::pin(async move {
     let normalized_target = normalize_endpoint(&target_endpoint);
-    if normalized_target.is_empty() || is_self_endpoint(&state.self_endpoint, &normalized_target) {
+    if normalized_target.is_empty() || is_self_endpoint(&state.self_endpoint, &normalized_target) || depth == 0 {
         return;
     }
 
-    // Évite d'initier une négociation si le pair est déjà connu
+    // Évite d'initier une négociation si le pair est déjà connu ou en cours de négociation
     {
         let peers = state.peers.read().await;
         if peers.values().any(|p| normalize_endpoint(&p.endpoint) == normalized_target) {
@@ -534,10 +636,24 @@ fn connect_to_peer(
         }
     }
 
+    {
+        let mut in_flight = match state.in_flight.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if !in_flight.insert(normalized_target.clone()) {
+            return;
+        }
+    }
+
+    let _guard = InFlightGuard { in_flight: state.in_flight.clone(), target: normalized_target.clone() };
+
+    let outgoing_secret = Uuid::new_v4().to_string();
     let handshake_url = format!("{}/handshake", normalized_target);
     let req = HandshakeRequest {
         id: state.id,
         endpoint: state.self_endpoint.clone(),
+        auth_token: Some(outgoing_secret.clone()),
     };
 
     match state.http_client.post(&handshake_url).json(&req).send().await {
@@ -557,6 +673,8 @@ fn connect_to_peer(
                                     last_seen: Utc::now(),
                                     interactions_count: 0,
                                 },
+                                outgoing_token: body.auth_token,
+                                incoming_token: Some(outgoing_secret),
                             },
                         );
 
@@ -571,14 +689,15 @@ fn connect_to_peer(
                                     && ep != &state.self_endpoint
                                     && !registered_endpoints.contains(ep)
                             })
+                            .take(MAX_GOSSIP_FANOUT)
                             .collect()
                     };
 
                     info!(remote_peer_id = %body.id, "Connexion établie avec succès");
 
-                    // Découverte récursive des pairs retournés par la réponse de poignée de main
+                    // Découverte récursive bornée par la profondeur
                     for peer_endpoint in peers_to_discover {
-                        tokio::spawn(connect_to_peer(state.clone(), peer_endpoint));
+                        tokio::spawn(connect_to_peer(state.clone(), peer_endpoint, depth - 1));
                     }
                 }
             }
@@ -606,11 +725,12 @@ async fn discover_peers_from(state: NodeState, target_endpoint: String) {
                         .filter(|ep| {
                             !ep.is_empty() && ep != &state.self_endpoint && !known.contains(ep)
                         })
+                        .take(MAX_GOSSIP_FANOUT)
                         .collect()
                 };
 
                 for endpoint in to_connect {
-                    tokio::spawn(connect_to_peer(state.clone(), endpoint));
+                    tokio::spawn(connect_to_peer(state.clone(), endpoint, 1));
                 }
             }
         }
@@ -684,7 +804,7 @@ async fn discover_local_machine_nodes(state: &NodeState) {
                                 && !is_self_endpoint(&state.self_endpoint, &normalized)
                                 && !known_endpoints.contains(&normalized)
                             {
-                                tokio::spawn(connect_to_peer(state.clone(), normalized));
+                                tokio::spawn(connect_to_peer(state.clone(), normalized, 1));
                             }
                         }
                     }
