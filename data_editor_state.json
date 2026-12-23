@@ -1,0 +1,13 @@
+{
+  "port": 0,
+  "is_open": false,
+  "selected_models": [
+    "rocket",
+    "rocket_type_form"
+  ],
+  "page_size": 10,
+  "current_pages": {
+    "rocket_type_form": 0
+  },
+  "search_filter": ""
+}

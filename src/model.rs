@@ -10,6 +10,15 @@ pub struct PeerReputation {
     pub interactions_count: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct MultiverseTrace {
+    pub known_channels: Vec<String>,
+    pub hops: Vec<String>,
+    pub first_contact: DateTime<Utc>,
+    pub last_interaction_type: Option<String>,
+    pub metadata: std::collections::HashMap<String, String>,
+}
+
 impl Default for PeerReputation {
     fn default() -> Self {
         Self {
@@ -30,6 +39,8 @@ pub struct PeerInfo {
     pub outgoing_token: Option<String>,
     #[serde(default)]
     pub incoming_token: Option<String>,
+    #[serde(default)]
+    pub multiverse: MultiverseTrace,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -45,6 +56,13 @@ pub struct HandshakeResponse {
     pub id: Uuid,
     pub accepted: bool,
     pub known_peers: Vec<String>,
+    #[serde(default)]
+    pub auth_token: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DisconnectRequest {
+    pub id: Uuid,
     #[serde(default)]
     pub auth_token: Option<String>,
 }
@@ -120,4 +138,58 @@ pub struct NetworkStats {
     pub total_known_endpoints: usize,
     pub estimated_network_size: usize,
     pub timestamp: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FormFieldDef {
+    pub id: String,
+    pub label: String,
+    pub field_type: String,
+    #[serde(default)]
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub required: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DynamicModelDef {
+    pub creator_id: Uuid,
+    pub created_at: DateTime<Utc>,
+    pub model_name: String,
+    pub title: String,
+    pub fields: Vec<FormFieldDef>,
+}
+
+impl DynamicModelDef {
+    pub fn unique_key(&self) -> String {
+        format!("{}:{}:{}", self.creator_id, self.created_at.to_rfc3339(), self.model_name)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelInstance {
+    pub instance_id: Uuid,
+    pub model: DynamicModelDef,
+    pub creator_id: Uuid,
+    pub created_at: DateTime<Utc>,
+    pub data: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelSyncPayload {
+    pub sync_type: String,
+    #[serde(default)]
+    pub instance: Option<ModelInstance>,
+    #[serde(default)]
+    pub bundle: Option<ResourceBundle>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResourceBundle {
+    pub bundle_id: Uuid,
+    pub sender_id: Uuid,
+    pub label: String,
+    pub models: Vec<DynamicModelDef>,
+    pub instances: Vec<ModelInstance>,
+    pub created_at: DateTime<Utc>,
 }

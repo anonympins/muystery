@@ -1,0 +1,49 @@
+{
+  "rocket_type_form": {
+    "creator_id": "e48de966-7579-46b4-b78c-63f8c112082b",
+    "created_at": "2026-12-23T06:03:22.613262100Z",
+    "model_name": "rocket_type_form",
+    "title": "Type de fusée",
+    "fields": [
+      {
+        "id": "name",
+        "label": "Nom",
+        "field_type": "text",
+        "options": [],
+        "required": true
+      },
+      {
+        "id": "propellant_type",
+        "label": "Type de propulseur",
+        "field_type": "select",
+        "options": [
+          "Noyau léger",
+          "Propulseur à plasma",
+          "Hydrogène"
+        ],
+        "required": true
+      },
+      {
+        "id": "thrust",
+        "label": "Poussée (kN)",
+        "field_type": "number",
+        "options": [],
+        "required": true
+      },
+      {
+        "id": "max_altitude",
+        "label": "Altitude maximale (km)",
+        "field_type": "number",
+        "options": [],
+        "required": true
+      },
+      {
+        "id": "launch_cost",
+        "label": "Coût de lancement (€)",
+        "field_type": "number",
+        "options": [],
+        "required": true
+      }
+    ]
+  }
+}

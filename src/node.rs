@@ -1,6 +1,6 @@
 use crate::model::{
-    DirectMessage, HandshakeRequest, HandshakeResponse, NetworkStats, OutgoingMessageRequest,
-    PeerInfo, PeerReputation, PingRequest,
+    DirectMessage, DisconnectRequest, HandshakeRequest, HandshakeResponse, MultiverseTrace, NetworkStats,
+    OutgoingMessageRequest, PeerInfo, PeerReputation, PingRequest,
 };
 use axum::{
     extract::State,
@@ -24,7 +24,7 @@ use tokio::sync::RwLock;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
-const MAX_SUSPICION_THRESHOLD: f32 = 5.0;
+pub const MAX_SUSPICION_THRESHOLD: f32 = 5.0;
 const TRUST_INCREMENT: f32 = 0.5;
 const SUSPICION_INCREMENT: f32 = 1.5;
 const MAX_GOSSIP_FANOUT: usize = 5;
@@ -40,6 +40,14 @@ pub struct NodeState {
     pub in_flight: Arc<std::sync::Mutex<HashSet<String>>>,
     pub seen_messages: Arc<std::sync::Mutex<HashSet<Uuid>>>,
     pub http_client: reqwest::Client,
+    pub received_messages: Arc<tokio::sync::RwLock<Vec<DirectMessage>>>,
+}
+
+pub struct NodeHandle {
+    pub state: NodeState,
+    pub shutdown_handle: axum_server::Handle<SocketAddr>,
+    pub quic_endpoint: quinn::Endpoint,
+    pub cache_path: String,
 }
 
 pub struct P2pNode;
@@ -58,14 +66,14 @@ impl Drop for InFlightGuard {
 }
 
 impl P2pNode {
-    pub async fn run(
+    pub async fn start(
         addr: Option<SocketAddr>,
         public_endpoint: Option<String>,
         mut bootstrap_peers: Vec<String>,
         cache_file: Option<String>,
         cert_path: Option<String>,
         key_path: Option<String>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<NodeHandle, Box<dyn std::error::Error>> {
         let (std_listener, local_addr) = match addr {
             Some(specified) => {
                 let listener = std::net::TcpListener::bind(specified)?;
@@ -126,6 +134,7 @@ impl P2pNode {
             peers: Arc::new(RwLock::new(HashMap::new())),
             in_flight: Arc::new(std::sync::Mutex::new(HashSet::new())),
             seen_messages: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            received_messages: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             http_client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(3))
                 .connect_timeout(Duration::from_secs(2))
@@ -146,6 +155,7 @@ impl P2pNode {
         let app = Router::new()
             .route("/handshake", post(handle_handshake))
             .route("/ping", post(handle_ping))
+            .route("/disconnect", post(handle_disconnect))
             .route("/message", post(handle_message))
             .route("/peers", get(handle_get_peers))
             .route("/stats", get(handle_stats))
@@ -174,19 +184,45 @@ impl P2pNode {
         let handle = axum_server::Handle::new();
         let shutdown_handle = handle.clone();
         let quic_shutdown_endpoint = quic_endpoint.clone();
+        let shutdown_state = state.clone();
         tokio::spawn(async move {
             shutdown_signal().await;
+            broadcast_disconnect(&shutdown_state).await;
             shutdown_handle.graceful_shutdown(Some(Duration::from_secs(2)));
             quic_shutdown_endpoint.close(0u32.into(), b"shutdown");
         });
 
         let server = axum_server::from_tcp_rustls(std_listener, rustls_config)?
-            .handle(handle);
-        let serve_res = server.serve(app.into_make_service()).await;
+            .handle(handle.clone());
+        tokio::spawn(async move {
+            if let Err(err) = server.serve(app.into_make_service()).await {
+                error!(%err, "Erreur du serveur HTTP/TLS");
+            }
+        });
 
-        info!("Arrêt du nœud, nettoyage du cache local");
-        let _ = tokio::fs::remove_file(&cache_path).await;
-        serve_res?;
+        Ok(NodeHandle {
+            state,
+            shutdown_handle: handle,
+            quic_endpoint,
+            cache_path,
+        })
+    }
+
+    #[allow(dead_code)]
+    pub async fn run(
+        addr: Option<SocketAddr>,
+        public_endpoint: Option<String>,
+        bootstrap_peers: Vec<String>,
+        cache_file: Option<String>,
+        cert_path: Option<String>,
+        key_path: Option<String>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let handle = Self::start(addr, public_endpoint, bootstrap_peers, cache_file, cert_path, key_path).await?;
+        shutdown_signal().await;
+        broadcast_disconnect(&handle.state).await;
+        handle.shutdown_handle.graceful_shutdown(Some(Duration::from_secs(2)));
+        handle.quic_endpoint.close(0u32.into(), b"shutdown");
+        let _ = tokio::fs::remove_file(&handle.cache_path).await;
         Ok(())
     }
 }
@@ -250,6 +286,10 @@ async fn handle_handshake(
         },
         outgoing_token: payload.auth_token.clone(),
         incoming_token: Some(session_token.clone()),
+        multiverse: MultiverseTrace {
+            first_contact: Utc::now(),
+            ..Default::default()
+        },
     });
 
     entry.endpoint = normalized_endpoint;
@@ -296,6 +336,37 @@ async fn handle_handshake(
             auth_token: Some(session_token),
         }),
     )
+}
+
+async fn handle_disconnect(
+    State(state): State<NodeState>,
+    Json(payload): Json<DisconnectRequest>,
+) -> StatusCode {
+    let mut peers = state.peers.write().await;
+    if let Some(peer) = peers.remove(&payload.id) {
+        info!(peer_id = %payload.id, endpoint = %peer.endpoint, "Pair déconnecté explicitement");
+        StatusCode::OK
+    } else {
+        StatusCode::NOT_FOUND
+    }
+}
+
+async fn broadcast_disconnect(state: &NodeState) {
+    let peers_snapshot: Vec<(String, Option<String>)> = {
+        let peers = state.peers.read().await;
+        peers.values().map(|p| (p.endpoint.clone(), p.outgoing_token.clone())).collect()
+    };
+    let client = state.http_client.clone();
+    let my_id = state.id;
+    let futures = peers_snapshot.into_iter().map(|(endpoint, token)| {
+        let client = client.clone();
+        async move {
+            let url = format!("{}/disconnect", endpoint.trim_end_matches('/'));
+            let req = DisconnectRequest { id: my_id, auth_token: token };
+            let _ = client.post(&url).json(&req).timeout(Duration::from_millis(800)).send().await;
+        }
+    });
+    futures::future::join_all(futures).await;
 }
 
 async fn handle_ping(State(state): State<NodeState>, Json(payload): Json<PingRequest>) -> StatusCode {
@@ -348,6 +419,7 @@ async fn handle_message(
             return StatusCode::UNAUTHORIZED;
         }
         peer.reputation.trust += TRUST_INCREMENT;
+        state.received_messages.write().await.push(msg.clone());
         info!(
             sender_id = %msg.sender_id,
             message_id = %msg.id,
@@ -454,8 +526,8 @@ async fn background_maintenance_loop(
     }
 
     let mut interval = tokio::time::interval_at(
-        tokio::time::Instant::now() + Duration::from_secs(15),
-        Duration::from_secs(15),
+        tokio::time::Instant::now() + Duration::from_secs(5),
+        Duration::from_secs(5),
     );
     let mut cycle: u64 = 0;
     loop {
@@ -465,8 +537,8 @@ async fn background_maintenance_loop(
             let peers = state.peers.read().await;
             peers
                 .iter()
-                // Piggybacking : seuls les pairs inactifs depuis plus de 15s sont testés
-                .filter(|(_, info)| (now - info.reputation.last_seen).num_seconds() >= 15)
+                // Piggybacking : seuls les pairs inactifs depuis plus de 5s sont testés
+                .filter(|(_, info)| (now - info.reputation.last_seen).num_seconds() >= 5)
                 .map(|(id, info)| (*id, info.endpoint.clone(), info.outgoing_token.clone()))
                 .collect()
         };
@@ -495,7 +567,7 @@ async fn background_maintenance_loop(
             .collect::<Vec<(Uuid, bool)>>()
             .await;
 
-        {
+        let healthy_endpoints: Vec<String> = {
             let mut peers = state.peers.write().await;
             for (id, success) in ping_results {
                 if let Some(peer) = peers.get_mut(&id) {
@@ -511,19 +583,15 @@ async fn background_maintenance_loop(
                     }
                 }
             }
-        }
 
-        // Purge des nœuds dont le niveau de suspicion dépasse le double du seuil maximal
-        let healthy_endpoints: Vec<String> = {
-            let mut peers = state.peers.write().await;
+            // Retrait immédiat des pairs déconnectés ou suspects
             peers.retain(|id, info| {
-                let keep = info.reputation.suspicion < (MAX_SUSPICION_THRESHOLD * 2.0);
-                if !keep {
-                    error!(peer_id = %id, "Pair banni et retiré du réseau");
+                let is_connected = info.reputation.suspicion < MAX_SUSPICION_THRESHOLD;
+                if !is_connected {
+                    warn!(peer_id = %id, endpoint = %info.endpoint, "Pair déconnecté retiré de la table active");
                 }
-                keep
+                is_connected
             });
-
             peers
                 .values()
                 .filter(|p| p.reputation.suspicion < MAX_SUSPICION_THRESHOLD)
@@ -624,6 +692,7 @@ fn create_quic_server_config(
     let key = rustls_pemfile::private_key(&mut &key_pem[..])?
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "Clé privée introuvable"))?;
 
+    #[allow(deprecated)]
     let mut quic_tls_config = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(certs, key)?;
@@ -765,6 +834,10 @@ fn connect_to_peer(
                                 },
                                 outgoing_token: body.auth_token,
                                 incoming_token: Some(outgoing_secret),
+                                multiverse: MultiverseTrace {
+                                    first_contact: Utc::now(),
+                                    ..Default::default()
+                                },
                             },
                         );
 
