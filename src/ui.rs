@@ -5733,11 +5733,14 @@ impl eframe::App for MultiverseApp {
                     let current_ground = self.sample_environment_height(self.camera_coords[0], self.camera_coords[2], self.camera_coords[1]);
                     let is_on_ground = self.camera_coords[1] <= current_ground + 1.75 + 0.08;
 
-                    let is_jetpack_active = !is_on_ground && do_jump && self.solar_charge > 0.01;
+                    let has_energy = self.solar_charge > 0.01;
+                    let is_jetpack_active = !is_on_ground && do_jump && has_energy;
                     is_jetpack_firing = is_jetpack_active;
 
                     let top_speed = if is_jetpack_active {
                         if is_sprint { 13.5 } else { 8.5 }
+                    } else if !is_on_ground && !has_energy {
+                        1.4
                     } else if is_sprint {
                         11.0
                     } else {
@@ -5754,6 +5757,8 @@ impl eframe::App for MultiverseApp {
 
                     let accel_rate = if is_on_ground {
                         if len_sq > 1e-4 { 16.0f32 } else { 12.0f32 }
+                    } else if !has_energy {
+                        1.2f32
                     } else {
                         if len_sq > 1e-4 { 13.0f32 } else { 2.2f32 }
                     };
@@ -5765,40 +5770,53 @@ impl eframe::App for MultiverseApp {
                     // Déplacement horizontal avec enjambement souple des corniches et plateformes
                     let next_x = self.camera_coords[0] + self.camera_velocity[0] * dt;
                     let next_z = self.camera_coords[2] + self.camera_velocity[2] * dt;
-                    let mantle_reach = if is_jetpack_active {
+                    let mantle_reach = if is_jetpack_active && has_energy {
                         1.90f32
-                    } else if !is_on_ground {
+                    } else if !is_on_ground && has_energy {
                         1.35f32
+                    } else if !is_on_ground {
+                        0.0f32
                     } else {
                         0.75f32
                     };
 
                     let next_ground = self.sample_environment_height(next_x, next_z, self.camera_coords[1]);
-                    let effective_ground = if next_ground <= player_feet + mantle_reach {
+                    let effective_ground = if !is_on_ground && !has_energy && next_ground > player_feet {
+                        // Chute libre sans énergie : blocage horizontal contre les rebords sans élévation
+                        self.camera_velocity[0] = 0.0;
+                        self.camera_velocity[2] = 0.0;
+                        current_ground
+                    } else if next_ground <= player_feet + mantle_reach {
                         self.camera_coords[0] = next_x;
                         self.camera_coords[2] = next_z;
-                        if next_ground > player_feet && !is_on_ground {
-                            self.camera_coords[1] = self.camera_coords[1].max(next_ground + 1.75);
+                        if next_ground > player_feet && !is_on_ground && has_energy {
+                            let lift = next_ground - player_feet;
+                            self.solar_charge = (self.solar_charge - lift * 0.05).max(0.0);
+                            self.camera_coords[1] = next_ground + 1.75;
                         }
                         next_ground
                     } else {
                         let ground_x = self.sample_environment_height(next_x, self.camera_coords[2], self.camera_coords[1]);
-                        let can_move_x = ground_x <= player_feet + mantle_reach;
+                        let can_move_x = ground_x <= player_feet + mantle_reach && (is_on_ground || has_energy || ground_x <= player_feet);
                         if can_move_x {
                             self.camera_coords[0] = next_x;
-                            if ground_x > player_feet && !is_on_ground {
-                                self.camera_coords[1] = self.camera_coords[1].max(ground_x + 1.75);
+                            if ground_x > player_feet && !is_on_ground && has_energy {
+                                let lift = ground_x - player_feet;
+                                self.solar_charge = (self.solar_charge - lift * 0.05).max(0.0);
+                                self.camera_coords[1] = ground_x + 1.75;
                             }
                         } else {
                             self.camera_velocity[0] = 0.0;
                         }
 
                         let ground_z = self.sample_environment_height(self.camera_coords[0], next_z, self.camera_coords[1]);
-                        let can_move_z = ground_z <= player_feet + mantle_reach;
+                        let can_move_z = ground_z <= player_feet + mantle_reach && (is_on_ground || has_energy || ground_z <= player_feet);
                         if can_move_z {
                             self.camera_coords[2] = next_z;
-                            if ground_z > player_feet && !is_on_ground {
-                                self.camera_coords[1] = self.camera_coords[1].max(ground_z + 1.75);
+                            if ground_z > player_feet && !is_on_ground && has_energy {
+                                let lift = ground_z - player_feet;
+                                self.solar_charge = (self.solar_charge - lift * 0.05).max(0.0);
+                                self.camera_coords[1] = ground_z + 1.75;
                             }
                         } else {
                             self.camera_velocity[2] = 0.0;
@@ -5807,7 +5825,11 @@ impl eframe::App for MultiverseApp {
                         self.sample_environment_height(self.camera_coords[0], self.camera_coords[2], self.camera_coords[1])
                     };
 
-                    let min_cam_y = effective_ground + 1.75;
+                    let min_cam_y = if !is_on_ground && !has_energy {
+                        current_ground + 1.75
+                    } else {
+                        effective_ground + 1.75
+                    };
 
                     // Simulation de pesanteur et propulsion jetpack solaire
                     const GRAVITY: f32 = 14.0;
@@ -5830,9 +5852,11 @@ impl eframe::App for MultiverseApp {
 
                     let sunlight = sample_cloud_overhead_transmittance(self.camera_coords[0], self.camera_coords[1], self.camera_coords[2]);
 
-                    if !is_jetpack_active {
-                        let recharge_rate = if is_on_ground { dt / 2.8 } else { dt / 6.0 };
-                        self.solar_charge = (self.solar_charge + recharge_rate * sunlight).min(1.0);
+                    // La régénération solaire est suspendue en l'air dès l'épuisement de l'énergie
+                    if is_on_ground {
+                        self.solar_charge = (self.solar_charge + (dt / 2.8) * sunlight).min(1.0);
+                    } else if has_energy && !is_jetpack_active {
+                        self.solar_charge = (self.solar_charge + (dt / 6.0) * sunlight).min(1.0);
                     }
 
                     self.camera_coords[1] += self.camera_velocity[1] * dt;
