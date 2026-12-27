@@ -319,8 +319,9 @@ impl SpatialActionVault {
             return Err("Identité de l'auteur non conforme à l'émetteur du paquet");
         }
 
-        if self.sequence > 0 && proof.sequence <= self.sequence {
-            return Err("Séquence d'action réémise ou désordonnée (rejeu détecté)");
+        let expected_sequence = self.sequence + 1;
+        if proof.sequence != expected_sequence {
+            return Err("Séquence d'action discontinue ou réémise (progression unitaire stricte requise)");
         }
 
         let dx = target_pos[0] - proof.actor_pos[0];
@@ -367,7 +368,7 @@ impl SpatialActionVault {
             op_byte,
         );
 
-        if self.sequence > 0 && proof.state_hash != expected_hash {
+        if proof.state_hash != expected_hash {
             return Err("Empreinte cryptographique de transition invalide ou corrompue");
         }
 
@@ -4001,13 +4002,18 @@ impl eframe::App for MultiverseApp {
                                             "Sécurité P2P ({sender_short}) : action rejetée ({err_msg})"
                                         ));
                                         self.llm_status = format!("Rejet P2P : {err_msg}");
-                                        if let Ok(mut peers_guard) = self.peers.try_write() {
+                                        let should_suspend = if let Ok(mut peers_guard) = self.peers.try_write() {
                                             if let Some(peer) = peers_guard.get_mut(&msg.sender_id) {
                                                 peer.reputation.suspicion += crate::node::SUSPICION_INCREMENT;
-                                                if peer.reputation.suspicion >= MAX_SUSPICION_THRESHOLD {
-                                                    self.add_log_message(format!("Pair {sender_short} suspendu pour violation du coffre-fort d'actions"));
-                                                }
+                                                peer.reputation.suspicion >= MAX_SUSPICION_THRESHOLD
+                                            } else {
+                                                false
                                             }
+                                        } else {
+                                            false
+                                        };
+                                        if should_suspend {
+                                            self.add_log_message(format!("Pair {sender_short} suspendu pour violation du coffre-fort d'actions"));
                                         }
                                     }
                                 }

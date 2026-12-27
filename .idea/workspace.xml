@@ -21,14 +21,7 @@
   </component>
   <component name="ChangeListManager">
     <list default="true" id="3b30effc-bff5-4b74-a10f-aeef4ca75e3c" name="Changes" comment="init">
-      <change beforePath="$PROJECT_DIR$/.gitignore" beforeDir="false" afterPath="$PROJECT_DIR$/.gitignore" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/.idea/workspace.xml" beforeDir="false" afterPath="$PROJECT_DIR$/.idea/workspace.xml" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/data_editor_state.json" beforeDir="false" afterPath="$PROJECT_DIR$/data_editor_state.json" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/model_instances.json" beforeDir="false" />
-      <change beforePath="$PROJECT_DIR$/models_registry.json" beforeDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/llm.rs" beforeDir="false" afterPath="$PROJECT_DIR$/src/llm.rs" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/src/llm_rules.rs" beforeDir="false" afterPath="$PROJECT_DIR$/src/llm_rules.rs" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/node.rs" beforeDir="false" afterPath="$PROJECT_DIR$/src/node.rs" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/src/ui.rs" beforeDir="false" afterPath="$PROJECT_DIR$/src/ui.rs" afterDir="false" />
     </list>
     <option name="SHOW_DIALOG" value="false" />
