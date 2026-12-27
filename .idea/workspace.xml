@@ -22,14 +22,9 @@
   <component name="ChangeListManager">
     <list default="true" id="3b30effc-bff5-4b74-a10f-aeef4ca75e3c" name="Changes" comment="">
       <change beforePath="$PROJECT_DIR$/.idea/workspace.xml" beforeDir="false" afterPath="$PROJECT_DIR$/.idea/workspace.xml" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/output_mesh.mtl" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/local_username.txt" beforeDir="false" afterPath="$PROJECT_DIR$/local_username.txt" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/src/llm_rules.rs" beforeDir="false" afterPath="$PROJECT_DIR$/src/llm_rules.rs" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/model.rs" beforeDir="false" afterPath="$PROJECT_DIR$/src/model.rs" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/node.rs" beforeDir="false" afterPath="$PROJECT_DIR$/src/node.rs" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/src/ui.rs" beforeDir="false" afterPath="$PROJECT_DIR$/src/ui.rs" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/tsr/bake_texture.py" beforeDir="false" />
-      <change beforePath="$PROJECT_DIR$/tsr/system.py" beforeDir="false" />
-      <change beforePath="$PROJECT_DIR$/tsr/utils.py" beforeDir="false" />
     </list>
     <option name="SHOW_DIALOG" value="false" />
     <option name="HIGHLIGHT_CONFLICTS" value="true" />
@@ -94,7 +89,7 @@
     "RunOnceActivity.typescript.service.memoryLimit.init": "true",
     "cidr.known.project.marker": "true",
     "codeWithMe.voiceChat.enabledByDefault": "false",
-    "git-widget-placeholder": "flattened",
+    "git-widget-placeholder": "main",
     "ignore.virus.scanning.warn.message": "true",
     "kotlin-language-version-configured": "true",
     "last_opened_file_path": "C:/Dev/muystery/src",

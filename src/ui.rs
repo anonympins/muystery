@@ -202,7 +202,87 @@ pub enum RailDrawerTab {
     Generation,
     Layers,
     QuicStreams,
+    Essences,
     Settings,
+}
+
+const SPIRITUAL_INVENTORY_FILE: &str = "spiritual_inventory.json";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum RareEssenceKind {
+    Celestial,
+    Amber,
+    Amethyst,
+    Emerald,
+    Ignis,
+}
+
+impl RareEssenceKind {
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            RareEssenceKind::Celestial => "Essence céleste",
+            RareEssenceKind::Amber => "Essence ambrée",
+            RareEssenceKind::Amethyst => "Essence d'améthyste",
+            RareEssenceKind::Emerald => "Essence d'émeraude",
+            RareEssenceKind::Ignis => "Essence ignée",
+        }
+    }
+
+    pub fn description(&self) -> &'static str {
+        match self {
+            RareEssenceKind::Celestial => "Vibration éthérée des hauteurs astrales imprégnée dans la roche",
+            RareEssenceKind::Amber => "Résine fossilisée et sève minérale conductrice de mémoire",
+            RareEssenceKind::Amethyst => "Cristallisation résonnante du vide et des flux de données",
+            RareEssenceKind::Emerald => "Énergie tellurique vitale issue des premières couches fertiles",
+            RareEssenceKind::Ignis => "Fragment incandescent conservant la chaleur primordiale du noyau",
+        }
+    }
+
+    pub fn color(&self) -> egui::Color32 {
+        match self {
+            RareEssenceKind::Celestial => egui::Color32::from_rgb(73, 215, 244),
+            RareEssenceKind::Amber => egui::Color32::from_rgb(255, 185, 35),
+            RareEssenceKind::Amethyst => egui::Color32::from_rgb(195, 85, 255),
+            RareEssenceKind::Emerald => egui::Color32::from_rgb(63, 229, 108),
+            RareEssenceKind::Ignis => egui::Color32::from_rgb(255, 85, 85),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SpiritualOrb {
+    pub id: Uuid,
+    pub essence: RareEssenceKind,
+    pub base_position: [f32; 3],
+    pub current_position: [f32; 3],
+    pub created_at: std::time::Instant,
+}
+
+pub fn sample_rare_material(pos: [f32; 3]) -> Option<RareEssenceKind> {
+    let ix = (pos[0].floor()) as i32;
+    let iy = (pos[1].floor()) as i32;
+    let iz = (pos[2].floor()) as i32;
+
+    let mut h = (ix as u32).wrapping_mul(374761393)
+        ^ (iy as u32).wrapping_mul(668265263)
+        ^ (iz as u32).wrapping_mul(951214013);
+    h = h.wrapping_mul(1274126177);
+    h ^= h >> 16;
+
+    let ground_y = procedural_base_height(pos[0], pos[2]);
+    let depth = ground_y - pos[1];
+
+    if depth > 0.4 && (h % 100) < 38 {
+        match (h / 100) % 5 {
+            0 => Some(RareEssenceKind::Celestial),
+            1 => Some(RareEssenceKind::Amber),
+            2 => Some(RareEssenceKind::Amethyst),
+            3 => Some(RareEssenceKind::Emerald),
+            _ => Some(RareEssenceKind::Ignis),
+        }
+    } else {
+        None
+    }
 }
 
 pub type TerrainGridShape = ConstShape3u32<80, 80, 80>;
@@ -1059,6 +1139,7 @@ impl GpuSceneRenderer {
         render_state: &eframe::egui_wgpu::RenderState,
         width: u32,
         height: u32,
+        logical_size: egui::Vec2,
         camera_coords: [f32; 3],
         camera_yaw: f32,
         camera_pitch: f32,
@@ -1143,9 +1224,11 @@ impl GpuSceneRenderer {
             ],
         ];
 
+        let log_w = logical_size.x.max(1.0);
+        let log_h = logical_size.y.max(1.0);
         let proj = if view_mode == ViewMode::Isometric {
-            let inv_w = 2.0 * zoom_scale / width as f32;
-            let inv_h = 2.0 * zoom_scale / height as f32;
+            let inv_w = 2.0 * zoom_scale / log_w;
+            let inv_h = 2.0 * zoom_scale / log_h;
             [
                 [inv_w, 0.0, 0.0, 0.0],
                 [0.0, inv_h, 0.0, 0.0],
@@ -1153,7 +1236,7 @@ impl GpuSceneRenderer {
                 [0.0, 0.0, 0.5, 1.0],
             ]
         } else {
-            let aspect = width as f32 / height.max(1) as f32;
+            let aspect = log_w / log_h;
             let fov_y = 60.0f32.to_radians();
             let f = 1.0 / (fov_y * 0.5).tan();
             let near = 0.2f32;
@@ -1514,6 +1597,8 @@ pub struct MultiverseApp {
     pub voxel_terrain: VoxelTerrain,
     pub last_synced_chunk: Option<[i32; 2]>,
     pub has_user_moved: bool,
+    pub spiritual_orbs: Vec<SpiritualOrb>,
+    pub spiritual_inventory: HashMap<RareEssenceKind, u32>,
 }
 
 impl MultiverseApp {
@@ -1661,12 +1746,42 @@ impl MultiverseApp {
             voxel_terrain: VoxelTerrain::new(),
             last_synced_chunk: None,
             has_user_moved: false,
+            spiritual_orbs: Vec::new(),
+            spiritual_inventory: Self::load_spiritual_inventory(),
         };
         app.relocate_to_activity_hotspot();
         if !app.username.trim().is_empty() {
             app.broadcast_username();
         }
         app
+    }
+
+    pub fn load_spiritual_inventory() -> HashMap<RareEssenceKind, u32> {
+        if let Ok(content) = std::fs::read_to_string(SPIRITUAL_INVENTORY_FILE) {
+            if let Ok(inv) = serde_json::from_str::<HashMap<RareEssenceKind, u32>>(&content) {
+                return inv;
+            }
+        }
+        HashMap::new()
+    }
+
+    pub fn save_spiritual_inventory(&self) {
+        if let Ok(json) = serde_json::to_string_pretty(&self.spiritual_inventory) {
+            let _ = std::fs::write(SPIRITUAL_INVENTORY_FILE, json);
+        }
+    }
+
+    pub fn check_and_spawn_essence_orb(&mut self, center: [f32; 3]) {
+        if let Some(essence) = sample_rare_material(center) {
+            self.spiritual_orbs.push(SpiritualOrb {
+                id: Uuid::new_v4(),
+                essence,
+                base_position: [center[0], center[1] + 0.25, center[2]],
+                current_position: [center[0], center[1] + 0.25, center[2]],
+                created_at: std::time::Instant::now(),
+            });
+            self.add_log_message(format!("Filon rare déterré : orbe d'essence ({}) apparu", essence.display_name()));
+        }
     }
 
     pub fn broadcast_username(&self) {
@@ -2375,6 +2490,7 @@ impl MultiverseApp {
                 ];
                 if self.voxel_terrain.dig_slab(center, half_size, half_height) {
                     self.broadcast_terrain_slab(TerrainSlab { center, half_size, half_height, op: TerrainOpKind::Dig });
+                    self.check_and_spawn_essence_orb(center);
                 }
                 self.llm_status = format!("Dalle creusée en ({:.1}, {:.1}, {:.1})", center[0], center[1], center[2]);
             }
@@ -3706,6 +3822,7 @@ impl eframe::App for MultiverseApp {
                         ("✨", RailDrawerTab::Generation, "Génération d'objets"),
                         ("📚", RailDrawerTab::Layers, "Calques de scène"),
                         ("⚡", RailDrawerTab::QuicStreams, "Flux QUIC"),
+                        ("🔮", RailDrawerTab::Essences, "Essences spirituelles"),
                     ];
 
                     for (icon, tab, label) in nav_buttons {
@@ -3764,6 +3881,7 @@ impl eframe::App for MultiverseApp {
                             RailDrawerTab::Generation => "Génération d'objets",
                             RailDrawerTab::Layers => "Calques de scène",
                             RailDrawerTab::QuicStreams => "Flux QUIC",
+                            RailDrawerTab::Essences => "Essences spirituelles",
                             RailDrawerTab::Settings => "Paramètres",
                         };
                         ui.heading(title);
@@ -4135,6 +4253,43 @@ impl eframe::App for MultiverseApp {
                             ui.label("Protocole : HTTP/3 QUIC 0-RTT");
                             ui.label("Flux d'échange de maillage actif");
                         }
+                        RailDrawerTab::Essences => {
+                            ui.label("Matériaux rares recueillis dans le terrain géologique :");
+                            ui.add_space(4.0);
+
+                            let all_essences = [
+                                RareEssenceKind::Celestial,
+                                RareEssenceKind::Amber,
+                                RareEssenceKind::Amethyst,
+                                RareEssenceKind::Emerald,
+                                RareEssenceKind::Ignis,
+                            ];
+
+                            egui::ScrollArea::vertical()
+                                .id_salt("essences_inventory_scroll")
+                                .show(ui, |ui| {
+                                    for essence in all_essences {
+                                        let count = self.spiritual_inventory.get(&essence).copied().unwrap_or(0);
+                                        ui.group(|ui| {
+                                            ui.horizontal(|ui| {
+                                                let (circle_rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+                                                ui.painter().circle_filled(circle_rect.center(), 7.0, essence.color());
+                                                ui.painter().circle_stroke(circle_rect.center(), 7.0, egui::Stroke::new(1.0, egui::Color32::WHITE));
+                                                ui.strong(egui::RichText::new(essence.display_name()).color(egui::Color32::from_rgb(222, 227, 231)));
+                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                    ui.monospace(egui::RichText::new(format!("{count} orbes")).strong().color(essence.color()));
+                                                });
+                                            });
+                                            ui.small(egui::RichText::new(essence.description()).color(egui::Color32::from_rgb(187, 203, 184)));
+                                        });
+                                        ui.add_space(4.0);
+                                    }
+
+                                    ui.add_space(8.0);
+                                    ui.separator();
+                                    ui.small("Astuce : creusez en profondeur dans la roche pour découvrir des filons et absorber leurs orbes spirituels.");
+                                });
+                        }
                         RailDrawerTab::Settings => {
                             ui.heading("Configuration des générateurs");
                             ui.add_space(4.0);
@@ -4338,8 +4493,8 @@ impl eframe::App for MultiverseApp {
                 } else {
                     self.camera_velocity = [0.0; 3];
                     let ground_height = self.sample_environment_height(self.camera_coords[0], self.camera_coords[2], self.camera_coords[1]);
-                    let min_cam_y = ground_height + 0.8;
-                    self.camera_coords[1] = self.camera_coords[1].max(min_cam_y);
+                    let blend = 1.0 - (-12.0f32 * dt).exp();
+                    self.camera_coords[1] += (ground_height - self.camera_coords[1]) * blend;
                 }
 
                 // Réévaluation continue du rafraîchissement pendant les déplacements et transitions cinématiques
@@ -4389,10 +4544,12 @@ impl eframe::App for MultiverseApp {
                     [l[0] / len, l[1] / len, l[2] / len]
                 };
 
-                let project_point = |pt: [f32; 3]| -> egui::Pos2 {
+                let cam_coords = self.camera_coords;
+                let screen_height = rect.height();
+                let project_point = move |pt: [f32; 3]| -> egui::Pos2 {
                     transform_and_project_point(
                         pt,
-                        self.camera_coords,
+                        cam_coords,
                         cy,
                         sy,
                         cp,
@@ -4400,7 +4557,7 @@ impl eframe::App for MultiverseApp {
                         center_screen,
                         is_iso,
                         zoom_scale,
-                        rect.height(),
+                        screen_height,
                     ).0
                 };
 
@@ -4580,6 +4737,7 @@ impl eframe::App for MultiverseApp {
                         if clicked_dig {
                             if self.voxel_terrain.dig_slab(center, half_size, half_height) {
                                 self.broadcast_terrain_slab(TerrainSlab { center, half_size, half_height, op: TerrainOpKind::Dig });
+                                self.check_and_spawn_essence_orb(center);
                             }
                             self.llm_status = format!("Dalle creusée (40 cm) en ({:.1}, {:.1}, {:.1})", center[0], center[1], center[2]);
                         } else {
@@ -4602,6 +4760,7 @@ impl eframe::App for MultiverseApp {
                         render_state,
                         pixel_w.max(1),
                         pixel_h.max(1),
+                        rect.size(),
                         self.camera_coords,
                         self.camera_yaw,
                         self.camera_pitch,
@@ -4667,6 +4826,70 @@ impl eframe::App for MultiverseApp {
                         draw_projected_line_segment(
                             p1, p2, self.camera_coords, cy, sy, cp, sp, center_screen, is_iso, zoom_scale, rect.height(), wire_stroke, &painter,
                         );
+                    }
+                }
+
+                // Simulation physique, attraction magnétique et rendu 3D des orbes spirituels
+                let player_pos = self.camera_coords;
+                let now_inst = std::time::Instant::now();
+                let mut collected_indices = Vec::new();
+
+                for (orb_idx, orb) in self.spiritual_orbs.iter_mut().enumerate() {
+                    let elapsed = orb.created_at.elapsed().as_secs_f32();
+                    let bob = (elapsed * 2.8).sin() * 0.14;
+                    orb.current_position[1] = orb.base_position[1] + bob;
+
+                    let dx = player_pos[0] - orb.current_position[0];
+                    let dy = (player_pos[1] - 0.7) - orb.current_position[1];
+                    let dz = player_pos[2] - orb.current_position[2];
+                    let dist_sq = dx * dx + dy * dy + dz * dz;
+
+                    // Attraction magnétique vers la caméra à portée
+                    if dist_sq < 36.0 && dist_sq > 0.04 {
+                        let dist = dist_sq.sqrt();
+                        let speed = (8.0 - dist).max(2.5) * dt;
+                        orb.current_position[0] += (dx / dist) * speed;
+                        orb.current_position[1] += (dy / dist) * speed;
+                        orb.current_position[2] += (dz / dist) * speed;
+                        orb.base_position[0] = orb.current_position[0];
+                        orb.base_position[2] = orb.current_position[2];
+                    }
+
+                    // Absorption de l'orbe spirituel au contact
+                    if dist_sq < 1.44 {
+                        collected_indices.push(orb_idx);
+                        continue;
+                    }
+
+                    let (screen_pos, _, visible) = transform_and_project_point(
+                        orb.current_position,
+                        self.camera_coords,
+                        cy,
+                        sy,
+                        cp,
+                        sp,
+                        center_screen,
+                        is_iso,
+                        zoom_scale,
+                        rect.height(),
+                    );
+                    if visible {
+                        let col = orb.essence.color();
+                        let pulse = 1.0 + (elapsed * 4.0).sin() * 0.25;
+                        let halo_col = egui::Color32::from_rgba_premultiplied(col.r() / 3, col.g() / 3, col.b() / 3, 50);
+                        painter.circle_filled(screen_pos, 16.0 * pulse, halo_col);
+                        painter.circle_filled(screen_pos, 9.0 * pulse, col);
+                        painter.circle_filled(screen_pos, 4.0, egui::Color32::WHITE);
+                    }
+                }
+
+                if !collected_indices.is_empty() {
+                    for idx in collected_indices.into_iter().rev() {
+                        let orb = self.spiritual_orbs.remove(idx);
+                        *self.spiritual_inventory.entry(orb.essence).or_insert(0) += 1;
+                        self.save_spiritual_inventory();
+                        self.add_log_message(format!("Orbe d'essence ({}) recueilli", orb.essence.display_name()));
+                        self.llm_status = format!("Essence spirituelle recueillie : {}", orb.essence.display_name());
                     }
                 }
 
@@ -4766,6 +4989,13 @@ impl eframe::App for MultiverseApp {
                                     let pt_y = project_point([obj.position[0], obj.position[1] + axis_offset, obj.position[2]]);
                                     let pt_z = project_point([obj.position[0], obj.position[1], obj.position[2] + axis_offset]);
 
+                                    let dir_x = pt_x - origin;
+                                    let len_sq_x = dir_x.length_sq().max(1e-4);
+                                    let dir_y = pt_y - origin;
+                                    let len_sq_y = dir_y.length_sq().max(1e-4);
+                                    let dir_z = pt_z - origin;
+                                    let len_sq_z = dir_z.length_sq().max(1e-4);
+
                                     let handle_size = egui::vec2(30.0, 30.0);
                                     let handle_x = ui.allocate_rect(egui::Rect::from_center_size(pt_x, handle_size), egui::Sense::drag());
                                     let handle_y = ui.allocate_rect(egui::Rect::from_center_size(pt_y, handle_size), egui::Sense::drag());
@@ -4794,7 +5024,8 @@ impl eframe::App for MultiverseApp {
 
                                     if handle_x.dragged() {
                                         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-                                        let delta = handle_x.drag_delta().x * 0.05;
+                                        let d = handle_x.drag_delta();
+                                        let delta = (d.x * dir_x.x + d.y * dir_x.y) / len_sq_x * axis_offset;
                                         obj.position[0] += delta;
                                         if self.grid_snap {
                                             obj.position[0] = (obj.position[0] / self.grid_step).round() * self.grid_step;
@@ -4802,7 +5033,8 @@ impl eframe::App for MultiverseApp {
                                     }
                                     if handle_y.dragged() {
                                         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-                                        let delta = -handle_y.drag_delta().y * 0.05;
+                                        let d = handle_y.drag_delta();
+                                        let delta = (d.x * dir_y.x + d.y * dir_y.y) / len_sq_y * axis_offset;
                                         obj.position[1] += delta;
                                         if self.grid_snap {
                                             obj.position[1] = (obj.position[1] / self.grid_step).round() * self.grid_step;
@@ -4810,7 +5042,8 @@ impl eframe::App for MultiverseApp {
                                     }
                                     if handle_z.dragged() {
                                         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-                                        let delta = handle_z.drag_delta().x * 0.05;
+                                        let d = handle_z.drag_delta();
+                                        let delta = (d.x * dir_z.x + d.y * dir_z.y) / len_sq_z * axis_offset;
                                         obj.position[2] += delta;
                                         if self.grid_snap {
                                             obj.position[2] = (obj.position[2] / self.grid_step).round() * self.grid_step;
