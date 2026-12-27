@@ -7,13 +7,14 @@
   ],
   "page_size": 100,
   "current_pages": {
-    "shared_object": 0,
+    "information_panneau": 0,
     "vehicle_type_form": 0,
+    "shared_object": 0,
     "rocket_type_form": 0
   },
   "search_filter": "",
-  "viewer_zoom": 0.98066664,
-  "viewer_yaw": -0.5799998,
-  "viewer_pitch": 0.61000043,
+  "viewer_zoom": 1.0,
+  "viewer_yaw": 0.0,
+  "viewer_pitch": 0.0,
   "render_mode": "Vertices"
 }

@@ -92,6 +92,296 @@ pub enum GizmoMode {
     Scale,
 }
 
+/// Preuve d'action vérifiable transmise sur le réseau P2P
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct VerifiedActionProof {
+    pub actor_id: Uuid,
+    pub actor_pos: [f32; 3],
+    pub sequence: u64,
+    pub timestamp_millis: u64,
+    pub state_hash: [u8; 32],
+}
+
+/// Hachage SHA-256 standard (FIPS 180-4) déterministe et autonome
+pub fn compute_sha256(data: &[u8]) -> [u8; 32] {
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let k: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+
+    let bit_len = (data.len() as u64) * 8;
+    let mut padded = data.to_vec();
+    padded.push(0x80);
+    while (padded.len() + 8) % 64 != 0 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes(chunk[i * 4..(i + 1) * 4].try_into().unwrap());
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+
+        let mut a = h[0];
+        let mut b = h[1];
+        let mut c = h[2];
+        let mut d = h[3];
+        let mut e = h[4];
+        let mut f = h[5];
+        let mut g = h[6];
+        let mut h_val = h[7];
+
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h_val.wrapping_add(s1).wrapping_add(ch).wrapping_add(k[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h_val = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(h_val);
+    }
+
+    let mut out = [0u8; 32];
+    for (i, val) in h.iter().enumerate() {
+        out[i * 4..(i + 1) * 4].copy_from_slice(&val.to_be_bytes());
+    }
+    out
+}
+
+fn compute_next_action_hash(
+    prev_hash: &[u8; 32],
+    actor_id: &Uuid,
+    sequence: u64,
+    timestamp_millis: u64,
+    actor_pos: [f32; 3],
+    target_pos: [f32; 3],
+    op_byte: u8,
+) -> [u8; 32] {
+    let mut data = Vec::with_capacity(32 + 16 + 8 + 8 + 12 + 12 + 1);
+    data.extend_from_slice(prev_hash);
+    data.extend_from_slice(actor_id.as_bytes());
+    data.extend_from_slice(&sequence.to_le_bytes());
+    data.extend_from_slice(&timestamp_millis.to_le_bytes());
+    for c in &actor_pos {
+        data.extend_from_slice(&c.to_le_bytes());
+    }
+    for c in &target_pos {
+        data.extend_from_slice(&c.to_le_bytes());
+    }
+    data.push(op_byte);
+    compute_sha256(&data)
+}
+
+/// Coffre-fort mathématique validant la contiguïté spatiale, la cinématique et la chaîne d'état
+#[derive(Clone, Debug)]
+pub struct SpatialActionVault {
+    pub last_actor_pos: Option<[f32; 3]>,
+    pub last_action_pos: [f32; 3],
+    pub last_action_time: std::time::Instant,
+    pub last_timestamp_millis: u64,
+    pub sequence: u64,
+    pub state_hash: [u8; 32],
+    pub max_reach_distance: f32,
+    pub min_action_interval_millis: u128,
+    pub max_velocity: f32,
+}
+
+impl SpatialActionVault {
+    pub fn new(max_reach_distance: f32, min_action_interval_millis: u128) -> Self {
+        Self {
+            last_actor_pos: None,
+            last_action_pos: [0.0, 0.0, 0.0],
+            last_action_time: std::time::Instant::now() - std::time::Duration::from_secs(10),
+            last_timestamp_millis: 0,
+            sequence: 0,
+            state_hash: [0u8; 32],
+            max_reach_distance,
+            min_action_interval_millis,
+            max_velocity: 35.0,
+        }
+    }
+
+    pub fn new_for_peer(max_reach_distance: f32, min_action_interval_millis: u128, max_velocity: f32) -> Self {
+        Self {
+            last_actor_pos: None,
+            last_action_pos: [0.0, 0.0, 0.0],
+            last_action_time: std::time::Instant::now() - std::time::Duration::from_secs(10),
+            last_timestamp_millis: 0,
+            sequence: 0,
+            state_hash: [0u8; 32],
+            max_reach_distance,
+            min_action_interval_millis,
+            max_velocity,
+        }
+    }
+
+    /// Valide une action locale et scelle une nouvelle preuve cryptographique
+    pub fn validate_and_record(
+        &mut self,
+        actor_id: Uuid,
+        player_pos: [f32; 3],
+        target_pos: [f32; 3],
+        op: TerrainOpKind,
+    ) -> Result<VerifiedActionProof, &'static str> {
+        let now = std::time::Instant::now();
+        if now.duration_since(self.last_action_time).as_millis() < self.min_action_interval_millis {
+            return Err("Cadence d'action trop rapide (protection anti-flood)");
+        }
+
+        let dx = target_pos[0] - player_pos[0];
+        let dy = target_pos[1] - player_pos[1];
+        let dz = target_pos[2] - player_pos[2];
+        let distance_sq = dx * dx + dy * dy + dz * dz;
+
+        if distance_sq > self.max_reach_distance * self.max_reach_distance {
+            return Err("Action hors de portée spatiale de l'utilisateur");
+        }
+
+        let now_millis = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+
+        self.sequence += 1;
+        let op_byte = match op {
+            TerrainOpKind::Dig => 0,
+            TerrainOpKind::Fill => 1,
+        };
+
+        let next_hash = compute_next_action_hash(
+            &self.state_hash,
+            &actor_id,
+            self.sequence,
+            now_millis,
+            player_pos,
+            target_pos,
+            op_byte,
+        );
+
+        self.last_actor_pos = Some(player_pos);
+        self.last_action_pos = target_pos;
+        self.last_action_time = now;
+        self.last_timestamp_millis = now_millis;
+        self.state_hash = next_hash;
+
+        Ok(VerifiedActionProof {
+            actor_id,
+            actor_pos: player_pos,
+            sequence: self.sequence,
+            timestamp_millis: now_millis,
+            state_hash: next_hash,
+        })
+    }
+
+    /// Vérifie formellement une action reçue depuis un pair P2P
+    pub fn verify_and_record(
+        &mut self,
+        sender_id: Uuid,
+        proof: &VerifiedActionProof,
+        target_pos: [f32; 3],
+        op: TerrainOpKind,
+    ) -> Result<(), &'static str> {
+        if proof.actor_id != sender_id {
+            return Err("Identité de l'auteur non conforme à l'émetteur du paquet");
+        }
+
+        if self.sequence > 0 && proof.sequence <= self.sequence {
+            return Err("Séquence d'action réémise ou désordonnée (rejeu détecté)");
+        }
+
+        let dx = target_pos[0] - proof.actor_pos[0];
+        let dy = target_pos[1] - proof.actor_pos[1];
+        let dz = target_pos[2] - proof.actor_pos[2];
+        let distance_sq = dx * dx + dy * dy + dz * dz;
+
+        let max_dist = self.max_reach_distance * 1.15;
+        if distance_sq > max_dist * max_dist {
+            return Err("Action géologique hors de portée euclidienne");
+        }
+
+        let now = std::time::Instant::now();
+        let elapsed_millis = now.duration_since(self.last_action_time).as_millis();
+        if self.sequence > 0 && elapsed_millis < self.min_action_interval_millis {
+            return Err("Cadence d'actions du pair trop rapide (flood)");
+        }
+
+        if let Some(last_pos) = self.last_actor_pos {
+            let dt_secs = (elapsed_millis as f32) / 1000.0;
+            if dt_secs > 0.001 {
+                let mx = proof.actor_pos[0] - last_pos[0];
+                let my = proof.actor_pos[1] - last_pos[1];
+                let mz = proof.actor_pos[2] - last_pos[2];
+                let move_dist = (mx * mx + my * my + mz * mz).sqrt();
+                if move_dist / dt_secs > self.max_velocity {
+                    return Err("Vitesse de déplacement suspecte / téléportation anormale");
+                }
+            }
+        }
+
+        let op_byte = match op {
+            TerrainOpKind::Dig => 0,
+            TerrainOpKind::Fill => 1,
+        };
+
+        let expected_hash = compute_next_action_hash(
+            &self.state_hash,
+            &proof.actor_id,
+            proof.sequence,
+            proof.timestamp_millis,
+            proof.actor_pos,
+            target_pos,
+            op_byte,
+        );
+
+        if self.sequence > 0 && proof.state_hash != expected_hash {
+            return Err("Empreinte cryptographique de transition invalide ou corrompue");
+        }
+
+        self.last_actor_pos = Some(proof.actor_pos);
+        self.last_action_pos = target_pos;
+        self.last_action_time = now;
+        self.last_timestamp_millis = proof.timestamp_millis;
+        self.sequence = proof.sequence;
+        self.state_hash = proof.state_hash;
+
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ScenePlacedObject {
     pub id: String,
@@ -352,7 +642,7 @@ pub fn sample_rare_material(pos: [f32; 3]) -> Option<RareEssenceKind> {
 }
 
 pub type TerrainGridShape = ConstShape3u32<80, 80, 80>;
-pub const TERRAIN_VOXEL_SCALE: f32 = 0.90;
+pub const TERRAIN_VOXEL_SCALE: f32 = 0.50;
 pub const TERRAIN_Y_MIN: f32 = -8.0;
 
 /// Relief géologique procédural continu
@@ -376,6 +666,10 @@ pub enum TerrainOpKind {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum TerrainSyncMessage {
     Delta(TerrainSlab),
+    VerifiedDelta {
+        slab: TerrainSlab,
+        proof: VerifiedActionProof,
+    },
     RequestChunk { chunk_coord: [i32; 2] },
     ChunkResponse { chunk_coord: [i32; 2], slabs: Vec<TerrainSlab> },
 }
@@ -461,15 +755,14 @@ impl TerrainSlab {
 
     #[inline]
     pub fn signed_distance_with_neighbors(&self, p: [f32; 3], neighbors: SlabNeighbors) -> f32 {
-        let delta_xz = 0.08f32;
-        let delta_y = 0.05f32;
+        let delta = 0.08f32;
 
-        let ext_pos_x = if neighbors.pos_x { delta_xz } else { 0.0 };
-        let ext_neg_x = if neighbors.neg_x { delta_xz } else { 0.0 };
-        let ext_pos_y = if neighbors.pos_y { delta_y } else { 0.0 };
-        let ext_neg_y = if neighbors.neg_y { delta_y } else { 0.0 };
-        let ext_pos_z = if neighbors.pos_z { delta_xz } else { 0.0 };
-        let ext_neg_z = if neighbors.neg_z { delta_xz } else { 0.0 };
+        let ext_pos_x = if neighbors.pos_x { delta } else { 0.0 };
+        let ext_neg_x = if neighbors.neg_x { delta } else { 0.0 };
+        let ext_pos_y = if neighbors.pos_y { delta } else { 0.0 };
+        let ext_neg_y = if neighbors.neg_y { delta } else { 0.0 };
+        let ext_pos_z = if neighbors.pos_z { delta } else { 0.0 };
+        let ext_neg_z = if neighbors.neg_z { delta } else { 0.0 };
 
         let dx = p[0] - self.center[0];
         let dy = p[1] - self.center[1];
@@ -493,12 +786,7 @@ impl TerrainSlab {
             -dz - (self.half_size + ext_neg_z)
         };
 
-        let ex = qx.max(0.0);
-        let ey = qy.max(0.0);
-        let ez = qz.max(0.0);
-        let ext_dist = (ex * ex + ey * ey + ez * ez).sqrt();
-        let int_dist = qx.max(qy).max(qz).min(0.0);
-        ext_dist + int_dist
+        qx.max(qy).max(qz)
     }
 
     pub fn to_bytes(&self) -> [u8; 21] {
@@ -539,6 +827,7 @@ pub struct VoxelMeshResult {
     pub vertices: Vec<GpuVertex>,
     pub indices: Vec<u32>,
     pub origin: [f32; 3],
+    pub version: u64,
 }
 
 pub struct VoxelTerrain {
@@ -546,6 +835,11 @@ pub struct VoxelTerrain {
     pub slab_neighbors: Vec<SlabNeighbors>,
     pub gpu_mesh: Option<(wgpu::Buffer, wgpu::Buffer, u32)>,
     pub origin: [f32; 3],
+    pub current_vertices: Vec<GpuVertex>,
+    pub current_indices: Vec<u32>,
+    pub needs_gpu_reupload: bool,
+    pub target_version: u64,
+    pub mesh_version: u64,
     last_cam_pos: [f32; 3],
     last_is_iso: bool,
     is_dirty: bool,
@@ -570,6 +864,11 @@ impl VoxelTerrain {
             mesh_sender,
             mesh_receiver,
             is_generating: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            current_vertices: Vec::new(),
+            current_indices: Vec::new(),
+            needs_gpu_reupload: false,
+            target_version: 0,
+            mesh_version: 0,
         }
     }
 
@@ -636,6 +935,10 @@ impl VoxelTerrain {
         let mut val = world_pos[1] - ground_y;
 
         for (slab, &neighbors) in self.slabs.iter().zip(&self.slab_neighbors) {
+            let h_bound = slab.half_size.max(slab.half_height) + 0.15;
+            if (world_pos[0] - slab.center[0]).abs() > h_bound || (world_pos[1] - slab.center[1]).abs() > h_bound || (world_pos[2] - slab.center[2]).abs() > h_bound {
+                continue;
+            }
             let d_box = slab.signed_distance_with_neighbors(world_pos, neighbors);
             match slab.op {
                 // Creusement : CSG différence max(terrain, -d_box)
@@ -650,7 +953,14 @@ impl VoxelTerrain {
 
     pub fn sample_height(&self, world_x: f32, world_z: f32) -> f32 {
         let base_y = procedural_base_height(world_x, world_z);
-        let mut y = base_y + 3.0;
+        let mut max_y = base_y + 4.0;
+        for s in &self.slabs {
+            if s.op == TerrainOpKind::Fill {
+                let top = s.center[1] + s.half_height;
+                if top > max_y { max_y = top; }
+            }
+        }
+        let mut y = max_y + 1.0;
         let min_y = TERRAIN_Y_MIN;
         let step = 0.05f32;
         while y >= min_y {
@@ -689,6 +999,9 @@ impl VoxelTerrain {
                 && (s.half_height - slab.half_height).abs() < 1e-3
         }) {
             self.slabs.swap_remove(idx);
+        self.target_version = self.target_version.wrapping_add(1);
+        self.apply_local_mesh_delta(slab);
+        self.needs_gpu_reupload = true;
             self.recompute_neighbors();
             self.is_dirty = true;
             self.save_chunk(chunk_coord);
@@ -696,10 +1009,98 @@ impl VoxelTerrain {
         }
 
         self.slabs.push(slab);
+        self.target_version = self.target_version.wrapping_add(1);
+        self.apply_local_mesh_delta(slab);
+        self.needs_gpu_reupload = true;
         self.recompute_neighbors();
         self.is_dirty = true;
         self.save_chunk(chunk_coord);
         true
+    }
+
+    pub fn apply_local_mesh_delta(&mut self, slab: TerrainSlab) {
+        let hx = slab.half_size;
+        let hy = slab.half_height;
+        let hz = slab.half_size;
+        let cx = slab.center[0];
+        let cy = slab.center[1];
+        let cz = slab.center[2];
+
+        let min_x = cx - hx;
+        let max_x = cx + hx;
+        let min_y = cy - hy;
+        let max_y = cy + hy;
+        let min_z = cz - hz;
+        let max_z = cz + hz;
+
+        let eps = 0.04f32;
+
+        if !self.current_indices.is_empty() && !self.current_vertices.is_empty() {
+            let mut new_indices = Vec::with_capacity(self.current_indices.len());
+            for chunk in self.current_indices.chunks_exact(3) {
+                let i0 = chunk[0] as usize;
+                let i1 = chunk[1] as usize;
+                let i2 = chunk[2] as usize;
+                if i0 < self.current_vertices.len() && i1 < self.current_vertices.len() && i2 < self.current_vertices.len() {
+                    let v0 = self.current_vertices[i0].position;
+                    let v1 = self.current_vertices[i1].position;
+                    let v2 = self.current_vertices[i2].position;
+
+                    let tri_cx = (v0[0] + v1[0] + v2[0]) / 3.0;
+                    let tri_cy = (v0[1] + v1[1] + v2[1]) / 3.0;
+                    let tri_cz = (v0[2] + v1[2] + v2[2]) / 3.0;
+
+                    let inside_x = tri_cx >= min_x - eps && tri_cx <= max_x + eps;
+                    let inside_y = tri_cy >= min_y - eps && tri_cy <= max_y + eps;
+                    let inside_z = tri_cz >= min_z - eps && tri_cz <= max_z + eps;
+
+                    if !(inside_x && inside_y && inside_z) {
+                        new_indices.extend_from_slice(&[chunk[0], chunk[1], chunk[2]]);
+                    }
+                }
+            }
+            self.current_indices = new_indices;
+        }
+
+        let base_y = procedural_base_height(cx, cz);
+        let depth = base_y - cy;
+        let rock_color = if depth <= 0.25 {
+            [0.48, 0.32, 0.18]
+        } else if depth <= 1.8 {
+            [0.48, 0.32, 0.18]
+        } else if depth <= 4.5 {
+            [0.34, 0.31, 0.29]
+        } else {
+            [0.21, 0.22, 0.25]
+        };
+        let grass_color = [0.18, 0.68, 0.28];
+
+        let mut add_quad = |p0: [f32; 3], p1: [f32; 3], p2: [f32; 3], p3: [f32; 3], normal: [f32; 3], color: [f32; 3]| {
+            let start = self.current_vertices.len() as u32;
+            self.current_vertices.push(GpuVertex { position: p0, normal, color });
+            self.current_vertices.push(GpuVertex { position: p1, normal, color });
+            self.current_vertices.push(GpuVertex { position: p2, normal, color });
+            self.current_vertices.push(GpuVertex { position: p3, normal, color });
+            self.current_indices.extend_from_slice(&[start, start + 1, start + 2, start, start + 2, start + 3]);
+        };
+
+        match slab.op {
+            TerrainOpKind::Dig => {
+                add_quad([min_x, min_y, min_z], [max_x, min_y, min_z], [max_x, min_y, max_z], [min_x, min_y, max_z], [0.0, 1.0, 0.0], rock_color);
+                add_quad([min_x, min_y, min_z], [min_x, min_y, max_z], [min_x, max_y, max_z], [min_x, max_y, min_z], [1.0, 0.0, 0.0], rock_color);
+                add_quad([max_x, min_y, max_z], [max_x, min_y, min_z], [max_x, max_y, min_z], [max_x, max_y, max_z], [-1.0, 0.0, 0.0], rock_color);
+                add_quad([max_x, min_y, min_z], [min_x, min_y, min_z], [min_x, max_y, min_z], [max_x, max_y, min_z], [0.0, 0.0, 1.0], rock_color);
+                add_quad([min_x, min_y, max_z], [max_x, min_y, max_z], [max_x, max_y, max_z], [min_x, max_y, max_z], [0.0, 0.0, -1.0], rock_color);
+            }
+            TerrainOpKind::Fill => {
+                add_quad([min_x, max_y, min_z], [min_x, max_y, max_z], [max_x, max_y, max_z], [max_x, max_y, min_z], [0.0, 1.0, 0.0], grass_color);
+                add_quad([min_x, min_y, max_z], [min_x, min_y, min_z], [max_x, min_y, min_z], [max_x, min_y, max_z], [0.0, -1.0, 0.0], rock_color);
+                add_quad([min_x, min_y, min_z], [min_x, max_y, min_z], [min_x, max_y, max_z], [min_x, min_y, max_z], [-1.0, 0.0, 0.0], rock_color);
+                add_quad([max_x, min_y, max_z], [max_x, max_y, max_z], [max_x, max_y, min_z], [max_x, min_y, min_z], [1.0, 0.0, 0.0], rock_color);
+                add_quad([min_x, min_y, min_z], [max_x, min_y, min_z], [max_x, max_y, min_z], [min_x, max_y, min_z], [0.0, 0.0, -1.0], rock_color);
+                add_quad([max_x, min_y, max_z], [min_x, min_y, max_z], [min_x, max_y, max_z], [max_x, max_y, max_z], [0.0, 0.0, 1.0], rock_color);
+            }
+        }
     }
 
     pub fn dig_slab(&mut self, center: [f32; 3], half_size: f32, half_height: f32) -> bool {
@@ -731,7 +1132,7 @@ impl VoxelTerrain {
         }).collect()
     }
 
-    pub fn raycast(&self, origin: [f32; 3], dir: [f32; 3], max_dist: f32) -> Option<[f32; 3]> {
+    pub fn raycast(&self, origin: [f32; 3], dir: [f32; 3], max_dist: f32) -> Option<([f32; 3], [f32; 3])> {
         let mut t = 0.15f32;
         while t < max_dist {
             let p = [
@@ -740,28 +1141,51 @@ impl VoxelTerrain {
                 origin[2] + dir[2] * t,
             ];
             let d = self.sample_sdf(p);
-            if d <= 0.02 {
-                return Some(p);
+            if d <= 0.025 {
+                let refined_t = (t - (0.02 - d)).max(0.0);
+                let hit = [
+                    origin[0] + dir[0] * refined_t,
+                    origin[1] + dir[1] * refined_t,
+                    origin[2] + dir[2] * refined_t,
+                ];
+                let eps = 0.02f32;
+                let nx = self.sample_sdf([hit[0] + eps, hit[1], hit[2]]) - self.sample_sdf([hit[0] - eps, hit[1], hit[2]]);
+                let ny = self.sample_sdf([hit[0], hit[1] + eps, hit[2]]) - self.sample_sdf([hit[0], hit[1] - eps, hit[2]]);
+                let nz = self.sample_sdf([hit[0], hit[1], hit[2] + eps]) - self.sample_sdf([hit[0], hit[1], hit[2] - eps]);
+                let len = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
+                return Some((hit, [nx / len, ny / len, nz / len]));
             }
-            t += d.abs().clamp(0.02, 0.12);
+            t += d.clamp(0.03, 0.35);
         }
         None
     }
 
     pub fn update_mesh(&mut self, cam_pos: [f32; 3], is_iso: bool, device: &wgpu::Device) {
         while let Ok(result) = self.mesh_receiver.try_recv() {
+            if result.version >= self.mesh_version {
+                self.mesh_version = result.version;
+                if result.version == self.target_version || self.current_vertices.is_empty() {
+                    self.current_vertices = result.vertices;
+                    self.current_indices = result.indices;
+                    self.origin = result.origin;
+                    self.needs_gpu_reupload = true;
+                }
+            }
+        }
+
+        if self.needs_gpu_reupload && !self.current_indices.is_empty() {
             let v_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("terrain_vbuf"),
-                contents: bytemuck::cast_slice(&result.vertices),
+                contents: bytemuck::cast_slice(&self.current_vertices),
                 usage: wgpu::BufferUsages::VERTEX,
             });
             let i_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("terrain_ibuf"),
-                contents: bytemuck::cast_slice(&result.indices),
+                contents: bytemuck::cast_slice(&self.current_indices),
                 usage: wgpu::BufferUsages::INDEX,
             });
-            self.origin = result.origin;
-            self.gpu_mesh = Some((v_buf, i_buf, result.indices.len() as u32));
+            self.gpu_mesh = Some((v_buf, i_buf, self.current_indices.len() as u32));
+            self.needs_gpu_reupload = false;
         }
 
         if self.last_is_iso != is_iso {
@@ -769,7 +1193,7 @@ impl VoxelTerrain {
             self.is_dirty = true;
         }
 
-        let voxel_scale = if is_iso { 0.65f32 } else { TERRAIN_VOXEL_SCALE };
+        let voxel_scale = if is_iso { 0.50f32 } else { TERRAIN_VOXEL_SCALE };
         let snap_step = if is_iso { 8.0f32 } else { 4.0f32 };
         let snap_x = (cam_pos[0] / snap_step).floor() * snap_step;
         let snap_z = (cam_pos[2] / snap_step).floor() * snap_step;
@@ -812,6 +1236,7 @@ impl VoxelTerrain {
         let mesh_sender = self.mesh_sender.clone();
         let is_generating_flag = self.is_generating.clone();
         let v_scale = voxel_scale;
+        let job_version = self.target_version;
 
         std::thread::spawn(move || {
             let mut sdf_buffer = vec![0.0f32; TerrainGridShape::USIZE];
@@ -866,6 +1291,10 @@ impl VoxelTerrain {
                                 if !slabs_ref.is_empty() {
                                     let wx = origin[0] + (x as f32) * v_scale;
                                     for (slab, &neighbors) in slabs_ref.iter().zip(neighbors_ref.iter()) {
+                                        let h_bound = slab.half_size.max(slab.half_height) + 0.15;
+                                        if (wx - slab.center[0]).abs() > h_bound || (wy - slab.center[1]).abs() > h_bound || (wz - slab.center[2]).abs() > h_bound {
+                                            continue;
+                                        }
                                         let d_box = slab.signed_distance_with_neighbors([wx, wy, wz], neighbors);
                                         match slab.op {
                                             TerrainOpKind::Dig => d = d.max(-d_box),
@@ -910,40 +1339,39 @@ impl VoxelTerrain {
                             let mut wy = origin[1] + local[1] * v_scale;
                             let mut wz = origin[2] + local[2] * v_scale;
 
-                            // Alignement géométrique strict des sommets sur les faces planes extérieures uniquement
+                            // Alignement géométrique strict des sommets sur les faces et coins des cubes/dalles
+                            let snap_tol = (v_scale * 0.70).max(0.35);
                             for (slab, &neighbors) in slabs_ref.iter().zip(neighbors_ref.iter()) {
-                                let dist = slab.signed_distance_with_neighbors([wx, wy, wz], neighbors);
-                                if dist.abs() < 0.12 {
-                                    let hx = slab.half_size;
-                                    let hy = slab.half_height;
-                                    let hz = slab.half_size;
-                                    let cx = slab.center[0];
-                                    let cy = slab.center[1];
-                                    let cz = slab.center[2];
+                                let hx = slab.half_size;
+                                let hy = slab.half_height;
+                                let hz = slab.half_size;
+                                let cx = slab.center[0];
+                                let cy = slab.center[1];
+                                let cz = slab.center[2];
 
-                                    // Face X (parois est / ouest) si la bordure n'est pas partagée
-                                    if wy >= cy - hy - 0.06 && wy <= cy + hy + 0.06 && wz >= cz - hz - 0.06 && wz <= cz + hz + 0.06 {
-                                        if !neighbors.neg_x && (wx - (cx - hx)).abs() < 0.09 {
-                                            wx = cx - hx;
-                                        } else if !neighbors.pos_x && (wx - (cx + hx)).abs() < 0.09 {
-                                            wx = cx + hx;
-                                        }
-                                    }
-                                    // Face Y (planchers et plafonds à 40 cm) si la bordure n'est pas partagée
-                                    if wx >= cx - hx - 0.06 && wx <= cx + hx + 0.06 && wz >= cz - hz - 0.06 && wz <= cz + hz + 0.06 {
-                                        if !neighbors.neg_y && (wy - (cy - hy)).abs() < 0.08 {
-                                            wy = cy - hy;
-                                        } else if !neighbors.pos_y && (wy - (cy + hy)).abs() < 0.08 {
-                                            wy = cy + hy;
-                                        }
-                                    }
-                                    // Face Z (parois nord / sud) si la bordure n'est pas partagée
-                                    if wx >= cx - hx - 0.06 && wx <= cx + hx + 0.06 && wy >= cy - hy - 0.06 && wy <= cy + hy + 0.06 {
-                                        if !neighbors.neg_z && (wz - (cz - hz)).abs() < 0.09 {
-                                            wz = cz - hz;
-                                        } else if !neighbors.pos_z && (wz - (cz + hz)).abs() < 0.09 {
-                                            wz = cz + hz;
-                                        }
+                                let in_box_x = wx >= cx - hx - snap_tol && wx <= cx + hx + snap_tol;
+                                let in_box_y = wy >= cy - hy - snap_tol && wy <= cy + hy + snap_tol;
+                                let in_box_z = wz >= cz - hz - snap_tol && wz <= cz + hz + snap_tol;
+
+                                if in_box_x && in_box_y && in_box_z {
+                                    let on_neg_x = !neighbors.neg_x && (wx - (cx - hx)).abs() < snap_tol;
+                                    let on_pos_x = !neighbors.pos_x && (wx - (cx + hx)).abs() < snap_tol;
+                                    let on_neg_z = !neighbors.neg_z && (wz - (cz - hz)).abs() < snap_tol;
+                                    let on_pos_z = !neighbors.pos_z && (wz - (cz + hz)).abs() < snap_tol;
+                                    let on_floor = !neighbors.neg_y && (wy - (cy - hy)).abs() < snap_tol;
+
+                                    if on_neg_x { wx = cx - hx; }
+                                    else if on_pos_x { wx = cx + hx; }
+
+                                    if on_neg_z { wz = cz - hz; }
+                                    else if on_pos_z { wz = cz + hz; }
+
+                                    if slab.op == TerrainOpKind::Fill {
+                                        let on_ceiling = !neighbors.pos_y && (wy - (cy + hy)).abs() < snap_tol;
+                                        if on_floor { wy = cy - hy; }
+                                        else if on_ceiling { wy = cy + hy; }
+                                    } else if on_floor {
+                                        wy = cy - hy;
                                     }
                                 }
                             }
@@ -952,6 +1380,10 @@ impl VoxelTerrain {
                                 let gy = procedural_base_height(p[0], p[2]);
                                 let mut val = p[1] - gy;
                                 for (slab, &neighbors) in slabs_ref.iter().zip(neighbors_ref.iter()) {
+                                    let h_bound = slab.half_size.max(slab.half_height) + 0.15;
+                                    if (p[0] - slab.center[0]).abs() > h_bound || (p[1] - slab.center[1]).abs() > h_bound || (p[2] - slab.center[2]).abs() > h_bound {
+                                        continue;
+                                    }
                                     let d_box = slab.signed_distance_with_neighbors(p, neighbors);
                                     match slab.op {
                                         TerrainOpKind::Dig => val = val.max(-d_box),
@@ -967,13 +1399,29 @@ impl VoxelTerrain {
                             let len = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
                             let mut normal = [nx / len, ny / len, nz / len];
 
-                            // Snap orthogonal des normales sur les faces des dalles
-                            if normal[0].abs() > 0.72 {
-                                normal = [normal[0].signum(), 0.0, 0.0];
-                            } else if normal[1].abs() > 0.72 {
-                                normal = [0.0, normal[1].signum(), 0.0];
-                            } else if normal[2].abs() > 0.72 {
-                                normal = [0.0, 0.0, normal[2].signum()];
+                            // Alignement direct des normales sur les faces orthogonales planes
+                            for (slab, &neighbors) in slabs_ref.iter().zip(neighbors_ref.iter()) {
+                                let hx = slab.half_size;
+                                let hy = slab.half_height;
+                                let hz = slab.half_size;
+                                let cx = slab.center[0];
+                                let cy = slab.center[1];
+                                let cz = slab.center[2];
+                                let sign = if slab.op == TerrainOpKind::Dig { -1.0 } else { 1.0 };
+
+                                if (wx - (cx - hx)).abs() < 1e-3 && !neighbors.neg_x {
+                                    normal = [-sign, 0.0, 0.0];
+                                } else if (wx - (cx + hx)).abs() < 1e-3 && !neighbors.pos_x {
+                                    normal = [sign, 0.0, 0.0];
+                                } else if (wy - (cy - hy)).abs() < 1e-3 && !neighbors.neg_y {
+                                    normal = [0.0, -sign, 0.0];
+                                } else if (wy - (cy + hy)).abs() < 1e-3 && !neighbors.pos_y && slab.op == TerrainOpKind::Fill {
+                                    normal = [0.0, 1.0, 0.0];
+                                } else if (wz - (cz - hz)).abs() < 1e-3 && !neighbors.neg_z {
+                                    normal = [0.0, 0.0, -sign];
+                                } else if (wz - (cz + hz)).abs() < 1e-3 && !neighbors.pos_z {
+                                    normal = [0.0, 0.0, sign];
+                                }
                             }
 
                             let base_y = procedural_base_height(wx, wz);
@@ -1003,6 +1451,7 @@ impl VoxelTerrain {
                 vertices: vertices_cache,
                 indices: sn_buffer.indices,
                 origin,
+                version: job_version,
             });
             is_generating_flag.store(false, std::sync::atomic::Ordering::Relaxed);
         });
@@ -1663,8 +2112,11 @@ pub struct MultiverseApp {
     pub voxel_terrain: VoxelTerrain,
     pub last_synced_chunk: Option<[i32; 2]>,
     pub has_user_moved: bool,
+    pub terrain_slab_level: u8,
     pub spiritual_orbs: Vec<SpiritualOrb>,
     pub spiritual_inventory: HashMap<RareEssenceKind, u32>,
+    pub action_vault: SpatialActionVault,
+    pub peer_vaults: HashMap<Uuid, SpatialActionVault>,
 }
 
 impl MultiverseApp {
@@ -1814,14 +2266,25 @@ impl MultiverseApp {
             voxel_terrain: VoxelTerrain::new(),
             last_synced_chunk: None,
             has_user_moved: false,
+            terrain_slab_level: 3,
             spiritual_orbs: Vec::new(),
             spiritual_inventory: Self::load_spiritual_inventory(),
+            action_vault: SpatialActionVault::new(8.0, 70),
+            peer_vaults: HashMap::new(),
         };
         app.relocate_to_activity_hotspot();
         if !app.username.trim().is_empty() {
             app.broadcast_username();
         }
         app
+    }
+
+    pub fn stop_ai_action(&mut self) {
+        self.llm_engine.abort();
+        self.pending_triposr_command = None;
+        self.live_json_stream.clear();
+        self.llm_status = "Action interrompue".to_string();
+        self.add_log_message("Action de l'IA interrompue par l'utilisateur".to_string());
     }
 
     pub fn load_spiritual_inventory() -> HashMap<RareEssenceKind, u32> {
@@ -2540,7 +3003,14 @@ impl MultiverseApp {
                 let pos = cmd.get("position").and_then(|v| v.as_array());
                 let requested_size = cmd.get("size").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
                 let half_size = (requested_size.clamp(0.2, 3.0) * 0.5).max(0.1);
-                let half_height = 0.20f32; // Hauteur totale de 40 centimètres
+                let step = half_size * 2.0;
+                let unit_h = step / 3.0;
+                let slab_level = cmd.get("slab_level")
+                    .and_then(|v| v.as_u64())
+                    .map(|l| (l as u8).clamp(1, 3))
+                    .unwrap_or(self.terrain_slab_level.clamp(1, 3));
+                let half_height = if slab_level == 3 { half_size } else { (unit_h * slab_level as f32) * 0.5 };
+                let h_step = if slab_level == 3 { step } else { unit_h };
                 let raw_center = if let Some(p) = pos {
                     [
                         p.get(0).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
@@ -2550,24 +3020,34 @@ impl MultiverseApp {
                 } else {
                     [0.0, 0.0, 0.0]
                 };
-                let step_xz = (half_size * 2.0).max(0.2);
-                let step_y = half_height * 2.0;
                 let center = [
-                    (raw_center[0] / step_xz).floor() * step_xz + half_size,
-                    (raw_center[1] / step_y).floor() * step_y + half_height,
-                    (raw_center[2] / step_xz).floor() * step_xz + half_size,
+                    (raw_center[0] / step).floor() * step + half_size,
+                    (raw_center[1] / h_step).floor() * h_step + half_height,
+                    (raw_center[2] / step).floor() * step + half_size,
                 ];
-                if self.voxel_terrain.dig_slab(center, half_size, half_height) {
-                    self.broadcast_terrain_slab(TerrainSlab { center, half_size, half_height, op: TerrainOpKind::Dig });
-                    self.check_and_spawn_essence_orb(center);
+                match self.action_vault.validate_and_record(self.local_id, self.camera_coords, center, TerrainOpKind::Dig) {
+                    Ok(proof) => {
+                        if self.voxel_terrain.dig_slab(center, half_size, half_height) {
+                            self.broadcast_terrain_slab(TerrainSlab { center, half_size, half_height, op: TerrainOpKind::Dig }, proof);
+                            self.check_and_spawn_essence_orb(center);
+                        }
+                        self.llm_status = format!("Terrain creusé ({}/3) en ({:.1}, {:.1}, {:.1})", slab_level, center[0], center[1], center[2]);
+                    }
+                    Err(reason) => self.llm_status = format!("Refus d'action géologique : {reason}"),
                 }
-                self.llm_status = format!("Dalle creusée en ({:.1}, {:.1}, {:.1})", center[0], center[1], center[2]);
             }
             "fill_terrain" => {
                 let pos = cmd.get("position").and_then(|v| v.as_array());
                 let requested_size = cmd.get("size").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
                 let half_size = (requested_size.clamp(0.2, 3.0) * 0.5).max(0.1);
-                let half_height = 0.20f32; // Hauteur totale de 40 centimètres
+                let step = half_size * 2.0;
+                let unit_h = step / 3.0;
+                let slab_level = cmd.get("slab_level")
+                    .and_then(|v| v.as_u64())
+                    .map(|l| (l as u8).clamp(1, 3))
+                    .unwrap_or(self.terrain_slab_level.clamp(1, 3));
+                let half_height = if slab_level == 3 { half_size } else { (unit_h * slab_level as f32) * 0.5 };
+                let h_step = if slab_level == 3 { step } else { unit_h };
                 let raw_center = if let Some(p) = pos {
                     [
                         p.get(0).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
@@ -2577,17 +3057,20 @@ impl MultiverseApp {
                 } else {
                     [0.0, 0.0, 0.0]
                 };
-                let step_xz = (half_size * 2.0).max(0.2);
-                let step_y = half_height * 2.0;
                 let center = [
-                    (raw_center[0] / step_xz).floor() * step_xz + half_size,
-                    (raw_center[1] / step_y).floor() * step_y + half_height,
-                    (raw_center[2] / step_xz).floor() * step_xz + half_size,
+                    (raw_center[0] / step).floor() * step + half_size,
+                    (raw_center[1] / h_step).floor() * h_step + half_height,
+                    (raw_center[2] / step).floor() * step + half_size,
                 ];
-                if self.voxel_terrain.fill_slab(center, half_size, half_height) {
-                    self.broadcast_terrain_slab(TerrainSlab { center, half_size, half_height, op: TerrainOpKind::Fill });
+                match self.action_vault.validate_and_record(self.local_id, self.camera_coords, center, TerrainOpKind::Fill) {
+                    Ok(proof) => {
+                        if self.voxel_terrain.fill_slab(center, half_size, half_height) {
+                            self.broadcast_terrain_slab(TerrainSlab { center, half_size, half_height, op: TerrainOpKind::Fill }, proof);
+                        }
+                        self.llm_status = format!("Terrain posé ({}/3) en ({:.1}, {:.1}, {:.1})", slab_level, center[0], center[1], center[2]);
+                    }
+                    Err(reason) => self.llm_status = format!("Refus d'action géologique : {reason}"),
                 }
-                self.llm_status = format!("Terre ajoutée en ({:.1}, {:.1}, {:.1})", center[0], center[1], center[2]);
             }
             "place_object" => {
                 let obj_id = cmd.get("object_id").and_then(|v| v.as_str()).unwrap_or("");
@@ -2955,6 +3438,12 @@ impl MultiverseApp {
             "network_action" => {
                 self.execute_network_action(&cmd);
             }
+            "stop_action" => {
+                self.stop_ai_action();
+                if let Some(msg) = cmd.get("message").and_then(|v| v.as_str()) {
+                    self.add_assistant_message(msg.to_string(), None);
+                }
+            }
             _ => {
                 if cmd.get("action").is_some() || cmd.get("target_endpoint").is_some() {
                     self.execute_network_action(&cmd);
@@ -2999,10 +3488,10 @@ impl MultiverseApp {
         }
     }
 
-    pub fn broadcast_terrain_slab(&self, slab: TerrainSlab) {
+    pub fn broadcast_terrain_slab(&self, slab: TerrainSlab, proof: VerifiedActionProof) {
         let payload = serde_json::json!({
             "channel": "terrain_sync",
-            "content": serde_json::to_value(TerrainSyncMessage::Delta(slab)).unwrap_or(serde_json::Value::Null),
+            "content": serde_json::to_value(TerrainSyncMessage::VerifiedDelta { slab, proof }).unwrap_or(serde_json::Value::Null),
             "priority": "low",
         });
         let url = format!("{}/broadcast", self.local_endpoint.trim_end_matches('/'));
@@ -3481,6 +3970,48 @@ impl eframe::App for MultiverseApp {
                 } else if msg.channel == "terrain_sync" {
                     if let Ok(sync_msg) = serde_json::from_value::<TerrainSyncMessage>(msg.content) {
                         match sync_msg {
+                            TerrainSyncMessage::VerifiedDelta { slab, proof } => {
+                                let peer_entry = self.peer_vaults.entry(msg.sender_id).or_insert_with(|| {
+                                    SpatialActionVault::new_for_peer(8.0, 60, 35.0)
+                                });
+                                match peer_entry.verify_and_record(msg.sender_id, &proof, slab.center, slab.op) {
+                                    Ok(_) => {
+                                        let was_empty = self.voxel_terrain.slabs.is_empty();
+                                        if self.voxel_terrain.apply_slab(slab) {
+                                            let op_label = match slab.op {
+                                                TerrainOpKind::Dig => "creusement sécurisé",
+                                                TerrainOpKind::Fill => "remblaiement sécurisé",
+                                            };
+                                            self.add_log_message(format!(
+                                                "Terrain P2P ({sender_short}) : {op_label} en ({:.1}, {:.1}, {:.1}) [seq #{}]",
+                                                slab.center[0], slab.center[1], slab.center[2], proof.sequence
+                                            ));
+                                            if !self.has_user_moved && was_empty {
+                                                self.relocate_to_activity_hotspot();
+                                            }
+                                        }
+                                        if let Ok(mut peers_guard) = self.peers.try_write() {
+                                            if let Some(peer) = peers_guard.get_mut(&msg.sender_id) {
+                                                peer.reputation.trust += 0.05;
+                                            }
+                                        }
+                                    }
+                                    Err(err_msg) => {
+                                        self.add_log_message(format!(
+                                            "Sécurité P2P ({sender_short}) : action rejetée ({err_msg})"
+                                        ));
+                                        self.llm_status = format!("Rejet P2P : {err_msg}");
+                                        if let Ok(mut peers_guard) = self.peers.try_write() {
+                                            if let Some(peer) = peers_guard.get_mut(&msg.sender_id) {
+                                                peer.reputation.suspicion += crate::node::SUSPICION_INCREMENT;
+                                                if peer.reputation.suspicion >= MAX_SUSPICION_THRESHOLD {
+                                                    self.add_log_message(format!("Pair {sender_short} suspendu pour violation du coffre-fort d'actions"));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             TerrainSyncMessage::Delta(slab) => {
                                 let was_empty = self.voxel_terrain.slabs.is_empty();
                                 if self.voxel_terrain.apply_slab(slab) {
@@ -4279,7 +4810,13 @@ impl eframe::App for MultiverseApp {
                         RailDrawerTab::Layers => {
                             ui.checkbox(&mut self.show_cad_grid, "Afficher la grille perspective CAD");
                             ui.label(format!("Entités dans la scène : {}", self.placed_scene_objects.len()));
-                            ui.small("En vue 1ère personne : clic gauche pour creuser en dalles (40 cm), clic droit pour remblayer");
+                            ui.small("En vue 1ère personne : clic gauche pour creuser, clic droit pour remblayer");
+                            ui.label("Format du terrain (Ctrl + molette) :");
+                            ui.horizontal(|ui| {
+                                ui.selectable_value(&mut self.terrain_slab_level, 1, "Dalle x1 (1/3)");
+                                ui.selectable_value(&mut self.terrain_slab_level, 2, "Dalle x2 (2/3)");
+                                ui.selectable_value(&mut self.terrain_slab_level, 3, "Cube (3/3)");
+                            });
                             ui.separator();
                             ui.label("Mode de visualisation :");
                             ui.horizontal(|ui| {
@@ -4406,6 +4943,18 @@ impl eframe::App for MultiverseApp {
                 let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.1);
 
                 let scene_resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+
+                // Bascule de l'épaisseur du gizmo terrain avec Ctrl + molette (1 = dalle x1, 2 = dalle x2, 3 = dalle x3 / cube)
+                if scene_resp.hovered() && ctx.input(|i| i.modifiers.ctrl || i.modifiers.command) {
+                    let scroll_y = ctx.input(|i| i.raw_scroll_delta.y);
+                    if scroll_y > 2.0 {
+                        self.terrain_slab_level = (self.terrain_slab_level + 1).min(3);
+                        ctx.request_repaint();
+                    } else if scroll_y < -2.0 {
+                        self.terrain_slab_level = self.terrain_slab_level.saturating_sub(1).max(1);
+                        ctx.request_repaint();
+                    }
+                }
 
                 // Contrôles FPS : orientation de la vue à la souris avec glissement fluide
                 if self.view_mode == ViewMode::FirstPerson {
@@ -4753,67 +5302,115 @@ impl eframe::App for MultiverseApp {
                     }
                 }
 
-                // Rayon sous le curseur pour prévisualiser la dalle et interagir avec le terrain
+                // Rayon sous le curseur (perspective FPS ou isométrique)
                 let hover_pointer = scene_resp.hover_pos().or_else(|| ctx.input(|i| i.pointer.hover_pos()));
-                let is_hovering_scene = self.dragged_asset.is_none()
-                    && (self.view_mode == ViewMode::FirstPerson || hover_pointer.map_or(false, |p| rect.contains(p)));
+                let is_hovering_scene = self.dragged_asset.is_none() && hover_pointer.map_or(false, |p| rect.contains(p));
 
-                let terrain_ray_dir = if self.view_mode == ViewMode::FirstPerson && is_hovering_scene {
+                let terrain_ray: Option<([f32; 3], [f32; 3])> = if is_hovering_scene {
+                    let m_pos = hover_pointer.unwrap();
+                    let ndc_x = (m_pos.x - center_x) / (rect.width() * 0.5).max(1.0);
+                    let ndc_y = (center_y - m_pos.y) / (rect.height() * 0.5).max(1.0);
+
                     let (sy, cy) = (self.camera_yaw.sin(), self.camera_yaw.cos());
-                    let (sp, cp) = (self.camera_pitch.sin(), self.camera_pitch.cos());
-                    Some([sy * cp, sp, cy * cp])
+                    let (sp, cp) = if is_iso {
+                        (-self.camera_pitch).sin_cos()
+                    } else {
+                        self.camera_pitch.sin_cos()
+                    };
+
+                    let cam_right = [cy, 0.0, -sy];
+                    let cam_up = [-sp * sy, cp, -sp * cy];
+                    let cam_forward = [cp * sy, sp, cp * cy];
+
+                    if is_iso {
+                        let rel_x = (m_pos.x - center_x) / zoom_scale;
+                        let rel_y = (center_y - m_pos.y) / zoom_scale;
+                        let r_orig = [
+                            self.camera_coords[0] + cam_right[0] * rel_x + cam_up[0] * rel_y - cam_forward[0] * 50.0,
+                            self.camera_coords[1] + cam_right[1] * rel_x + cam_up[1] * rel_y - cam_forward[1] * 50.0,
+                            self.camera_coords[2] + cam_right[2] * rel_x + cam_up[2] * rel_y - cam_forward[2] * 50.0,
+                        ];
+                        Some((r_orig, cam_forward))
+                    } else {
+                        let aspect = rect.width() / rect.height().max(1.0);
+                        let fov_factor = 30.0f32.to_radians().tan();
+                        let tan_x = ndc_x * aspect * fov_factor;
+                        let tan_y = ndc_y * fov_factor;
+                        let dx = cam_forward[0] + cam_right[0] * tan_x + cam_up[0] * tan_y;
+                        let dy = cam_forward[1] + cam_right[1] * tan_x + cam_up[1] * tan_y;
+                        let dz = cam_forward[2] + cam_right[2] * tan_x + cam_up[2] * tan_y;
+                        let len = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-6);
+                        Some((self.camera_coords, [dx / len, dy / len, dz / len]))
+                    }
                 } else {
                     None
                 };
 
-                let terrain_hit = terrain_ray_dir.and_then(|dir| {
-                    self.voxel_terrain.raycast(self.camera_coords, dir, 80.0).map(|hit| (dir, hit))
+                let terrain_hit = terrain_ray.and_then(|(r_orig, r_dir)| {
+                    self.voxel_terrain.raycast(r_orig, r_dir, 90.0).map(|(hit, norm)| (r_dir, hit, norm))
                 });
 
-                // Creusement en dalles de 40 cm au clic gauche, remise de terre au clic droit (réservé à la 1ère personne)
-                let clicked_dig = self.view_mode == ViewMode::FirstPerson && scene_resp.clicked_by(egui::PointerButton::Primary) && self.dragged_asset.is_none();
-                let clicked_fill = self.view_mode == ViewMode::FirstPerson && scene_resp.clicked_by(egui::PointerButton::Secondary) && self.dragged_asset.is_none();
+                // Creusement au clic gauche, empilement au clic droit
+                let is_orbiting = is_iso && scene_resp.dragged();
+                let clicked_dig = !is_orbiting && scene_resp.clicked_by(egui::PointerButton::Primary) && self.dragged_asset.is_none() && (self.view_mode == ViewMode::FirstPerson || self.selected_scene_object.is_none());
+                let clicked_fill = !is_orbiting && scene_resp.clicked_by(egui::PointerButton::Secondary) && self.dragged_asset.is_none();
 
-                if let Some((ray_dir, hit)) = terrain_hit {
+                if let Some((_ray_dir, hit, normal)) = terrain_hit {
                     if clicked_dig || clicked_fill {
-                        let step_xz = self.grid_step.max(0.5); // Pas de grille horizontale
-                        let step_y = 0.40f32;                  // Hauteur fixe de 40 centimètres
-                        let half_size = step_xz * 0.5;
-                        let half_height = step_y * 0.5;
-
-                        // Décalage le long du rayon : à l'intérieur du volume pour creuser, à l'extérieur pour empiler
-                        let target_pt = if clicked_dig {
-                            [
-                                hit[0] + ray_dir[0] * 0.08,
-                                hit[1] + ray_dir[1] * 0.08,
-                                hit[2] + ray_dir[2] * 0.08,
-                            ]
+                        let abs_x = normal[0].abs();
+                        let abs_y = normal[1].abs();
+                        let abs_z = normal[2].abs();
+                        let dominant_normal = if abs_y >= abs_x && abs_y >= abs_z {
+                            [0.0, normal[1].signum(), 0.0]
+                        } else if abs_x >= abs_z {
+                            [normal[0].signum(), 0.0, 0.0]
                         } else {
-                            [
-                                hit[0] - ray_dir[0] * 0.08,
-                                hit[1] - ray_dir[1] * 0.08,
-                                hit[2] - ray_dir[2] * 0.08,
-                            ]
+                            [0.0, 0.0, normal[2].signum()]
                         };
 
-                        // Magnétisme rigoureux sur la grille 3D
+                        let step = self.grid_step.max(0.5);
+                        let half_size = step * 0.5;
+                        let unit_h = step / 3.0;
+                        let level = self.terrain_slab_level.clamp(1, 3);
+                        let half_height = if level == 3 { half_size } else { (unit_h * level as f32) * 0.5 };
+                        let h_step = if level == 3 { step } else { unit_h };
+
+                        let shift = 0.20f32;
+                        let target_pt = if clicked_dig {
+                            [hit[0] - dominant_normal[0] * shift, hit[1] - dominant_normal[1] * shift, hit[2] - dominant_normal[2] * shift]
+                        } else {
+                            [hit[0] + dominant_normal[0] * shift, hit[1] + dominant_normal[1] * shift, hit[2] + dominant_normal[2] * shift]
+                        };
+
                         let center = [
-                            (target_pt[0] / step_xz).floor() * step_xz + half_size,
-                            (target_pt[1] / step_y).floor() * step_y + half_height,
-                            (target_pt[2] / step_xz).floor() * step_xz + half_size,
+                            (target_pt[0] / step).floor() * step + half_size,
+                            (target_pt[1] / h_step).floor() * h_step + half_height,
+                            (target_pt[2] / step).floor() * step + half_size,
                         ];
 
                         if clicked_dig {
-                            if self.voxel_terrain.dig_slab(center, half_size, half_height) {
-                                self.broadcast_terrain_slab(TerrainSlab { center, half_size, half_height, op: TerrainOpKind::Dig });
-                                self.check_and_spawn_essence_orb(center);
+                            match self.action_vault.validate_and_record(self.local_id, self.camera_coords, center, TerrainOpKind::Dig) {
+                                Ok(proof) => {
+                                    if self.voxel_terrain.dig_slab(center, half_size, half_height) {
+                                        self.broadcast_terrain_slab(TerrainSlab { center, half_size, half_height, op: TerrainOpKind::Dig }, proof);
+                                        self.check_and_spawn_essence_orb(center);
+                                        ctx.request_repaint();
+                                    }
+                                    self.llm_status = format!("Terrain creusé ({}/3) en ({:.1}, {:.1}, {:.1})", self.terrain_slab_level, center[0], center[1], center[2]);
+                                }
+                                Err(reason) => self.llm_status = format!("Refus d'action géologique : {reason}"),
                             }
-                            self.llm_status = format!("Dalle creusée (40 cm) en ({:.1}, {:.1}, {:.1})", center[0], center[1], center[2]);
                         } else {
-                            if self.voxel_terrain.fill_slab(center, half_size, half_height) {
-                                self.broadcast_terrain_slab(TerrainSlab { center, half_size, half_height, op: TerrainOpKind::Fill });
+                            match self.action_vault.validate_and_record(self.local_id, self.camera_coords, center, TerrainOpKind::Fill) {
+                                Ok(proof) => {
+                                    if self.voxel_terrain.fill_slab(center, half_size, half_height) {
+                                        self.broadcast_terrain_slab(TerrainSlab { center, half_size, half_height, op: TerrainOpKind::Fill }, proof);
+                                        ctx.request_repaint();
+                                    }
+                                    self.llm_status = format!("Terrain posé ({}/3) en ({:.1}, {:.1}, {:.1})", self.terrain_slab_level, center[0], center[1], center[2]);
+                                }
+                                Err(reason) => self.llm_status = format!("Refus d'action géologique : {reason}"),
                             }
-                            self.llm_status = format!("Terre remise en ({:.1}, {:.1}, {:.1})", center[0], center[1], center[2]);
                         }
                     }
                 }
@@ -4847,22 +5444,37 @@ impl eframe::App for MultiverseApp {
                     }
                 }
 
-                // Prévisualisation filaire rouge de la dalle de creusement sous le curseur
-                if let Some((ray_dir, hit)) = terrain_hit {
-                    let step_xz = self.grid_step.max(0.5);
-                    let step_y = 0.40f32;
-                    let half_size = step_xz * 0.5;
-                    let half_height = step_y * 0.5;
+                // Prévisualisation filaire du bloc sous le curseur
+                if let Some((_ray_dir, hit, normal)) = terrain_hit {
+                    let is_fill_mode = ui.input(|i| i.pointer.button_down(egui::PointerButton::Secondary));
+                    let abs_x = normal[0].abs();
+                    let abs_y = normal[1].abs();
+                    let abs_z = normal[2].abs();
+                    let dominant_normal = if abs_y >= abs_x && abs_y >= abs_z {
+                        [0.0, normal[1].signum(), 0.0]
+                    } else if abs_x >= abs_z {
+                        [normal[0].signum(), 0.0, 0.0]
+                    } else {
+                        [0.0, 0.0, normal[2].signum()]
+                    };
 
+                    let step = self.grid_step.max(0.5);
+                    let half_size = step * 0.5;
+                    let unit_h = step / 3.0;
+                    let level = self.terrain_slab_level.clamp(1, 3);
+                    let half_height = if level == 3 { half_size } else { (unit_h * level as f32) * 0.5 };
+                    let h_step = if level == 3 { step } else { unit_h };
+
+                    let shift = 0.20f32;
                     let preview_pt = [
-                        hit[0] + ray_dir[0] * 0.08,
-                        hit[1] + ray_dir[1] * 0.08,
-                        hit[2] + ray_dir[2] * 0.08,
+                        hit[0] + if is_fill_mode { dominant_normal[0] } else { -dominant_normal[0] } * shift,
+                        hit[1] + if is_fill_mode { dominant_normal[1] } else { -dominant_normal[1] } * shift,
+                        hit[2] + if is_fill_mode { dominant_normal[2] } else { -dominant_normal[2] } * shift,
                     ];
                     let center = [
-                        (preview_pt[0] / step_xz).floor() * step_xz + half_size,
-                        (preview_pt[1] / step_y).floor() * step_y + half_height,
-                        (preview_pt[2] / step_xz).floor() * step_xz + half_size,
+                        (preview_pt[0] / step).floor() * step + half_size,
+                        (preview_pt[1] / h_step).floor() * h_step + half_height,
+                        (preview_pt[2] / step).floor() * step + half_size,
                     ];
 
                     let min_x = center[0] - half_size;
@@ -4872,7 +5484,12 @@ impl eframe::App for MultiverseApp {
                     let min_z = center[2] - half_size;
                     let max_z = center[2] + half_size;
 
-                    let wire_stroke = egui::Stroke::new(1.8_f32, egui::Color32::from_rgb(240, 50, 50));
+                    let wire_color = if is_fill_mode {
+                        egui::Color32::from_rgb(63, 229, 108)
+                    } else {
+                        egui::Color32::from_rgb(240, 50, 50)
+                    };
+                    let wire_stroke = egui::Stroke::new(1.8_f32, wire_color);
                     let slab_edges = [
                         // Face inférieure
                         ([min_x, min_y, min_z], [max_x, min_y, min_z]),
@@ -5176,7 +5793,12 @@ impl eframe::App for MultiverseApp {
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
                             let mode_txt = if self.view_mode == ViewMode::Isometric { "vue isométrique" } else { "mode première personne" };
-                            ui.strong(egui::RichText::new(format!("Scène 3D — {mode_txt}")).small().color(egui::Color32::from_rgb(222, 227, 231)));
+                            let slab_label = match self.terrain_slab_level {
+                                1 => "dalle x1 (1/3)",
+                                2 => "dalle x2 (2/3)",
+                                _ => "cube (3/3)",
+                            };
+                            ui.strong(egui::RichText::new(format!("Scène 3D — {mode_txt} [{slab_label}]")).small().color(egui::Color32::from_rgb(222, 227, 231)));
                             ui.small(
                                 egui::RichText::new(format!(
                                     "Caméra: X {:.1} · Y {:.1} · Z {:.1} | Yaw: {:.1}°",
@@ -5374,6 +5996,9 @@ impl eframe::App for MultiverseApp {
                                     ui.horizontal(|ui| {
                                         ui.strong(egui::RichText::new("Stream JSON temps réel").color(egui::Color32::from_rgb(255, 215, 0)));
                                         ui.spinner();
+                                        if ui.small_button("Arrêter").clicked() {
+                                            self.stop_ai_action();
+                                        }
                                         if ui.small_button("Effacer").clicked() {
                                             self.live_json_stream.clear();
                                         }
@@ -5399,9 +6024,14 @@ impl eframe::App for MultiverseApp {
 
                     ui.separator();
             ui.horizontal(|ui| {
+                        let is_generating = self.llm_engine.is_generating.load(std::sync::atomic::Ordering::Relaxed);
                         let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
                         let edit = ui.text_edit_singleline(&mut self.prompt_input);
-                        if (ui.button("Envoyer").clicked() || (edit.lost_focus() && enter_pressed))
+                        if is_generating {
+                            if ui.button(egui::RichText::new("Arrêter").color(egui::Color32::from_rgb(255, 100, 100))).clicked() {
+                                self.stop_ai_action();
+                            }
+                        } else if (ui.button("Envoyer").clicked() || (edit.lost_focus() && enter_pressed))
                             && !self.prompt_input.trim().is_empty()
                         {
                             trigger_pipeline = true;

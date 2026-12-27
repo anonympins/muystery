@@ -26,8 +26,8 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 pub const MAX_SUSPICION_THRESHOLD: f32 = 5.0;
-const TRUST_INCREMENT: f32 = 0.5;
-const SUSPICION_INCREMENT: f32 = 1.5;
+pub const TRUST_INCREMENT: f32 = 0.5;
+pub const SUSPICION_INCREMENT: f32 = 1.5;
 const MAX_GOSSIP_FANOUT: usize = 5;
 const MAX_DISCOVERY_DEPTH: u8 = 3;
 const MAX_ACTIVE_PEERS: usize = 200;

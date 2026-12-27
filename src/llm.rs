@@ -2,6 +2,7 @@ use crate::llm_rules::{
     RULE_DEFAULT_INTENT,
 };
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tracing::{error, info, warn};
 
@@ -115,6 +116,8 @@ pub struct LlmEngine {
     pub context: Arc<Mutex<Option<CandleInferenceContext>>>,
     pub status_message: Arc<Mutex<String>>,
     pub loading_state: Arc<Mutex<ModelLoadingState>>,
+    pub is_generating: Arc<AtomicBool>,
+    pub abort_flag: Arc<AtomicBool>,
 }
 
 impl LlmEngine {
@@ -123,6 +126,8 @@ impl LlmEngine {
             context: Arc::new(Mutex::new(None)),
             status_message: Arc::new(Mutex::new("Initialisation du moteur LLM...".to_string())),
             loading_state: Arc::new(Mutex::new(ModelLoadingState::Unloaded)),
+            is_generating: Arc::new(AtomicBool::new(false)),
+            abort_flag: Arc::new(AtomicBool::new(false)),
         };
 
         let ctx_slot = engine.context.clone();
@@ -301,10 +306,21 @@ impl LlmEngine {
         context_json: &str,
         mut on_token: F,
     ) -> Result<LlmOutput, Box<dyn std::error::Error + Send + Sync>> {
+        self.abort_flag.store(false, Ordering::SeqCst);
+        self.is_generating.store(true, Ordering::SeqCst);
+
+        struct GenerationScopeGuard(Arc<AtomicBool>);
+        impl Drop for GenerationScopeGuard {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        let _guard = GenerationScopeGuard(self.is_generating.clone());
+
         let raw_generation = {
             let mut guard = self.context.lock().map_err(|_| "Verrouillage du contexte LLM impossible")?;
             if let Some(ctx) = guard.as_mut() {
-                generate_with_candle(ctx, system_rule, user_prompt, context_json, &self.status_message, |piece| {
+                generate_with_candle(ctx, system_rule, user_prompt, context_json, &self.status_message, &self.abort_flag, |piece| {
                     on_token(piece.to_string());
                 })?
             } else {
@@ -340,6 +356,10 @@ impl LlmEngine {
         } else {
             Ok(LlmOutput::TextResponse(raw_generation))
         }
+    }
+
+    pub fn abort(&self) {
+        self.abort_flag.store(true, Ordering::SeqCst);
     }
 }
 
@@ -401,6 +421,7 @@ fn generate_with_candle<F: FnMut(&str)>(
     user_prompt: &str,
     context_json: &str,
     status_slot: &Arc<Mutex<String>>,
+    abort_flag: &Arc<AtomicBool>,
     mut on_token: F,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     let prompt = format!(
@@ -429,8 +450,15 @@ fn generate_with_candle<F: FnMut(&str)>(
         stop_tokens
     };
 
-    let max_tokens = 2048;
+    let max_tokens = 15000;
     for index in 0..max_tokens {
+        if abort_flag.load(Ordering::Relaxed) {
+            if let Ok(mut status) = status_slot.lock() {
+                *status = "Génération interrompue".to_string();
+            }
+            return Err("Interruption demandée par l'utilisateur".into());
+        }
+
         let context_index = if index == 0 { 0 } else { all_tokens.len() - 1 };
         let input_tokens = if index == 0 {
             all_tokens.as_slice()
