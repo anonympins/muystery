@@ -1,0 +1,671 @@
+<!DOCTYPE html><html lang="fr" class="dark"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Multivers — Workbench 3D P2P</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'success': '#00C853',
+        'on-success': '#003912',
+        'success-container': '#003912',
+        'on-success-container': '#69FF87',
+        'warning': '#FFB300',
+        'on-warning': '#2B1800',
+        'warning-container': '#3D2400',
+        'on-warning-container': '#FFD180',
+        'info': '#03B9D5',
+        'on-info': '#002B33',
+        'info-container': '#00363F',
+        'on-info-container': '#A8EDFF',
+        'light-primary': '#006E2A',
+        'light-on-primary': '#FFFFFF',
+        'light-primary-container': '#00C853',
+        'light-on-primary-container': '#004C1B',
+        'light-secondary': '#006879',
+        'light-on-secondary': '#FFFFFF',
+        'light-secondary-container': '#54E0FD',
+        'light-on-secondary-container': '#006170',
+        'light-tertiary': '#9D4139',
+        'light-on-tertiary': '#FFFFFF',
+        'light-tertiary-container': '#FF8D81',
+        'light-on-tertiary-container': '#76251F',
+        'light-error': '#BA1A1A',
+        'light-on-error': '#FFFFFF',
+        'light-error-container': '#FFDAD6',
+        'light-on-error-container': '#93000A',
+        'light-background': '#F5FAFE',
+        'light-on-background': '#161C20',
+        'light-surface': '#F5FAFE',
+        'light-surface-dim': '#D5DBDF',
+        'light-surface-bright': '#F5FAFE',
+        'light-surface-container-lowest': '#FFFFFF',
+        'light-surface-container-low': '#EFF4F9',
+        'light-surface-container': '#E9EFF3',
+        'light-surface-container-high': '#E3E9ED',
+        'light-surface-container-highest': '#DEE3E7',
+        'light-on-surface': '#161C20',
+        'light-surface-variant': '#D7E7D3',
+        'light-on-surface-variant': '#3C4A3C',
+        'light-outline': '#6C7B6A',
+        'light-outline-variant': '#BBCBB8',
+        'light-inverse-surface': '#2B3135',
+        'light-inverse-on-surface': '#ECF1F6',
+        'light-inverse-primary': '#3CE36A',
+        'dark-primary': '#3FE56C',
+        'dark-on-primary': '#003912',
+        'dark-primary-container': '#00C853',
+        'dark-on-primary-container': '#004C1B',
+        'dark-secondary': '#49D7F4',
+        'dark-on-secondary': '#00363F',
+        'dark-secondary-container': '#03B9D5',
+        'dark-on-secondary-container': '#004450',
+        'dark-tertiary': '#FFB7AE',
+        'dark-on-tertiary': '#601410',
+        'dark-tertiary-container': '#FF8D81',
+        'dark-on-tertiary-container': '#76251F',
+        'dark-error': '#FFB4AB',
+        'dark-on-error': '#690005',
+        'dark-error-container': '#93000A',
+        'dark-on-error-container': '#FFDAD6',
+        'dark-background': '#0E1417',
+        'dark-on-background': '#DEE3E7',
+        'dark-surface': '#0E1417',
+        'dark-surface-dim': '#0E1417',
+        'dark-surface-bright': '#343A3D',
+        'dark-surface-container-lowest': '#090F12',
+        'dark-surface-container-low': '#161C20',
+        'dark-surface-container': '#1A2024',
+        'dark-surface-container-high': '#252B2E',
+        'dark-surface-container-highest': '#303639',
+        'dark-on-surface': '#DEE3E7',
+        'dark-surface-variant': '#3C4A3C',
+        'dark-on-surface-variant': '#BBCBB8',
+        'dark-outline': '#869583',
+        'dark-outline-variant': '#3C4A3C',
+        'dark-inverse-surface': '#DEE3E7',
+        'dark-inverse-on-surface': '#2B3135',
+        'dark-inverse-primary': '#006E2A',
+      },
+      borderRadius: {
+        'xs': '4px',
+        'sm': '6px',
+        'DEFAULT': '8px',
+        'md': '12px',
+        'lg': '16px',
+        'full': '9999px',
+      },
+      spacing: {
+        'xs': '4px',
+        'sm': '8px',
+        'md': '12px',
+        'lg': '16px',
+        'xl': '24px',
+        '2xl': '32px',
+        'rail-width': '56px',
+      },
+      fontFamily: {
+        'display': ['"Syne"', 'sans-serif'],
+        'headline': ['"Syne"', 'sans-serif'],
+        'title': ['"Work Sans"', 'sans-serif'],
+        'body': ['"Work Sans"', 'sans-serif'],
+        'label': ['"Work Sans"', 'sans-serif'],
+        'mono': ['"Source Code Pro"', 'monospace'],
+      },
+      fontSize: {
+        'display-lg': ['36px', { lineHeight: '42px', letterSpacing: '-0.5px', fontWeight: '700' }],
+        'display-lg-mobile': ['28px', { lineHeight: '34px', letterSpacing: '-0.25px', fontWeight: '700' }],
+        'headline-lg': ['24px', { lineHeight: '30px', letterSpacing: '-0.25px', fontWeight: '700' }],
+        'headline-md': ['20px', { lineHeight: '26px', letterSpacing: '-0.15px', fontWeight: '700' }],
+        'title-md': ['16px', { lineHeight: '22px', letterSpacing: '0px', fontWeight: '600' }],
+        'title-sm': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '600' }],
+        'body-md': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-sm': ['12px', { lineHeight: '18px', letterSpacing: '0px', fontWeight: '400' }],
+        'label-lg': ['13px', { lineHeight: '18px', letterSpacing: '0.1px', fontWeight: '600' }],
+        'label-md': ['12px', { lineHeight: '16px', letterSpacing: '0.15px', fontWeight: '500' }],
+        'label-sm': ['12px', { lineHeight: '14px', letterSpacing: '0.2px', fontWeight: '600' }],
+        'mono-sm': ['12px', { lineHeight: '18px', letterSpacing: '0px', fontWeight: '500' }],
+        'mono-xs': ['12px', { lineHeight: '15px', letterSpacing: '0px', fontWeight: '400' }],
+      },
+      transitionDuration: {
+        'state-change': '100ms',
+        'surface-enter': '220ms',
+        'surface-exit': '150ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'surface-enter': '0ms',
+        'surface-exit': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'surface-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+        'surface-exit': 'cubic-bezier(0.3, 0, 1, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Syne:wght@600;700;800&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Work+Sans:wght@400;500;600&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Source+Code+Pro:wght@400;500;600&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>
+    .material-symbols-outlined, .material-symbols-rounded, .material-symbols-sharp, .material-icons {
+      display: inline-block;
+      width: 1em;
+      height: 1em;
+      line-height: 1 !important;
+      box-sizing: content-box;
+      overflow: hidden;
+      white-space: nowrap;
+      direction: ltr;
+      vertical-align: middle;
+    }
+    [hidden] { display: none !important; }
+    .cad-grid-overlay {
+      background-image:
+        linear-gradient(to right, rgba(63, 229, 108, 0.09) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(63, 229, 108, 0.09) 1px, transparent 1px);
+      background-size: 48px 48px;
+    }
+    .timeline-scroll::-webkit-scrollbar {
+      height: 6px;
+    }
+    .timeline-scroll::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    .timeline-scroll::-webkit-scrollbar-thumb {
+      background: #3C4A3C;
+      border-radius: 9999px;
+    }
+  </style>
+</head>
+<body class="bg-dark-background text-dark-on-background font-body antialiased selection:bg-dark-primary-container selection:text-dark-on-primary-container">
+
+  <div class="min-h-[1024px] flex flex-col bg-dark-surface" data-stitch-vh="min-h-[1024px]===min-h-screen">
+
+    <!-- TOP HORIZONTAL SERVER TIMELINE GALLERY -->
+    <header class="sticky top-0 z-30 bg-dark-surface-container-lowest border-b border-dark-outline-variant px-lg py-sm">
+      <div class="flex items-stretch gap-md">
+
+        <!-- Brand & HTTP/3 QUIC Anchor -->
+        <div class="shrink-0 flex flex-col justify-between pr-md border-r border-dark-outline-variant min-w-44">
+          <div class="flex items-center gap-sm">
+            <div class="w-8 h-8 rounded-sm bg-dark-primary text-dark-on-primary flex items-center justify-center shrink-0">
+              <span class="material-symbols-outlined text-title-md" aria-hidden="true">deployed_code</span>
+            </div>
+            <div>
+              <h1 data-design-text-token="headline-md" class="font-headline text-headline-md text-dark-on-surface leading-none">Multivers</h1>
+              <p data-design-text-token="mono-xs" class="font-mono text-mono-xs text-dark-on-surface-variant tabular-nums">HTTP/3 · QUIC P2P</p>
+            </div>
+          </div>
+          <div class="flex items-center gap-xs mt-sm">
+            <span data-component-id="badge-dot" data-component-type="badge" data-component-variant="dot" role="status" aria-label="Réseau actif" class="inline-block w-2 h-2 rounded-full bg-success"></span>
+            <span data-design-text-token="label-sm" class="font-label text-label-sm text-dark-on-surface-variant tabular-nums">4 pairs · 11 ms</span>
+          </div>
+        </div>
+
+        <!-- Horizontal Server Timeline (Square Object Cards + Server Notification Messages) -->
+        <div class="flex-1 flex items-stretch gap-sm overflow-x-auto timeline-scroll pb-xs" aria-label="Chronologie serveur en direct">
+
+          <!-- Square Object Badge Card 1: Créé (Draggable) -->
+          <article draggable="true" data-object-name="Dôme Serre" data-object-img="../../images/obj_hydroponic_pod.jpg" data-component-id="card-elevated" data-component-type="card" data-component-variant="elevated" class="draggable-object shrink-0 w-32 bg-dark-surface-container-low border border-dark-outline-variant rounded p-xs flex flex-col gap-xs cursor-grab hover:border-dark-primary transition-colors duration-state-change">
+            <div class="relative w-full aspect-square rounded-xs overflow-hidden bg-dark-surface-container">
+              <img src="images/image_1.png" alt="Dôme Serre" class="w-full h-full object-cover">
+              <span data-component-id="badge-success" data-component-type="badge" data-component-variant="success" role="status" class="absolute top-xs left-xs inline-flex items-center gap-xs px-xs py-xs rounded-xs bg-success-container text-on-success-container">
+                <span class="material-symbols-outlined text-label-sm" aria-hidden="true">check_circle</span>
+                <span data-design-text-token="label-sm" class="font-label text-label-sm">Créé</span>
+              </span>
+            </div>
+            <div class="flex items-center justify-between gap-xs px-xs">
+              <span data-design-text-token="label-md" class="font-label text-label-md text-dark-on-surface truncate">Dôme Serre</span>
+              <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-dark-on-surface-variant tabular-nums shrink-0">14:32</span>
+            </div>
+          </article>
+
+          <!-- Server Notification: Info -->
+          <div class="shrink-0 w-52 bg-dark-surface-container-lowest border border-dark-outline-variant rounded p-sm flex flex-col justify-between gap-xs">
+            <div class="flex items-center justify-between gap-xs">
+              <span data-component-id="badge-info" data-component-type="badge" data-component-variant="status" role="status" class="inline-flex items-center gap-xs px-xs py-xs rounded-xs bg-info-container text-on-info-container">
+                <span class="material-symbols-outlined text-label-sm" aria-hidden="true">info</span>
+                <span data-design-text-token="label-sm" class="font-label text-label-sm">Info</span>
+              </span>
+              <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-dark-on-surface-variant tabular-nums">14:32:19</span>
+            </div>
+            <p data-design-text-token="body-sm" class="font-body text-body-sm text-dark-on-surface">
+              Sync P2P HTTP/3 validée (3.2 Mo glTF) sur 4 pairs.
+            </p>
+          </div>
+
+          <!-- Square Object Badge Card 2: Génération en cours... -->
+          <article draggable="true" data-object-name="Bioréacteur" data-object-img="../../images/obj_bioreactor_tower.jpg" data-component-id="card-elevated" data-component-type="card" data-component-variant="elevated" class="draggable-object shrink-0 w-32 bg-dark-surface-container-low border border-dark-secondary rounded p-xs flex flex-col gap-xs cursor-grab hover:border-dark-primary transition-colors duration-state-change">
+            <div class="relative w-full aspect-square rounded-xs overflow-hidden bg-dark-surface-container">
+              <img src="images/image_2.png" alt="Bioréacteur" class="w-full h-full object-cover">
+              <span data-component-id="badge-info" data-component-type="badge" data-component-variant="status" role="status" class="absolute top-xs left-xs inline-flex items-center gap-xs px-xs py-xs rounded-xs bg-info-container text-on-info-container">
+                <span class="material-symbols-outlined text-label-sm" aria-hidden="true">autorenew</span>
+                <span data-design-text-token="label-sm" class="font-label text-label-sm">En cours...</span>
+              </span>
+            </div>
+            <div class="flex items-center justify-between gap-xs px-xs">
+              <span data-design-text-token="label-md" class="font-label text-label-md text-dark-on-surface truncate">Bioréacteur</span>
+              <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-dark-on-surface-variant tabular-nums shrink-0">14:33</span>
+            </div>
+          </article>
+
+          <!-- Server Notification: Warn -->
+          <div class="shrink-0 w-52 bg-dark-surface-container-lowest border border-dark-outline-variant rounded p-sm flex flex-col justify-between gap-xs">
+            <div class="flex items-center justify-between gap-xs">
+              <span data-component-id="badge-warning" data-component-type="badge" data-component-variant="warning" role="status" class="inline-flex items-center gap-xs px-xs py-xs rounded-xs bg-warning-container text-on-warning-container">
+                <span class="material-symbols-outlined text-label-sm" aria-hidden="true">warning</span>
+                <span data-design-text-token="label-sm" class="font-label text-label-sm">Warn</span>
+              </span>
+              <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-dark-on-surface-variant tabular-nums">14:33:45</span>
+            </div>
+            <p data-design-text-token="body-sm" class="font-body text-body-sm text-dark-on-surface">
+              VRAM GPU à 84% pendant la décimation LOD.
+            </p>
+          </div>
+
+          <!-- Square Object Badge Card 3: Créé (Draggable) -->
+          <article draggable="true" data-object-name="Rover Solaire" data-object-img="../../images/obj_solar_rover.jpg" data-component-id="card-elevated" data-component-type="card" data-component-variant="elevated" class="draggable-object shrink-0 w-32 bg-dark-surface-container-low border border-dark-outline-variant rounded p-xs flex flex-col gap-xs cursor-grab hover:border-dark-primary transition-colors duration-state-change">
+            <div class="relative w-full aspect-square rounded-xs overflow-hidden bg-dark-surface-container">
+              <img src="images/image_3.png" alt="Rover Solaire" class="w-full h-full object-cover">
+              <span data-component-id="badge-success" data-component-type="badge" data-component-variant="success" role="status" class="absolute top-xs left-xs inline-flex items-center gap-xs px-xs py-xs rounded-xs bg-success-container text-on-success-container">
+                <span class="material-symbols-outlined text-label-sm" aria-hidden="true">check_circle</span>
+                <span data-design-text-token="label-sm" class="font-label text-label-sm">Créé</span>
+              </span>
+            </div>
+            <div class="flex items-center justify-between gap-xs px-xs">
+              <span data-design-text-token="label-md" class="font-label text-label-md text-dark-on-surface truncate">Rover Solaire</span>
+              <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-dark-on-surface-variant tabular-nums shrink-0">14:33</span>
+            </div>
+          </article>
+
+          <!-- Server Notification: Alert -->
+          <div class="shrink-0 w-52 bg-dark-surface-container-lowest border border-dark-outline-variant rounded p-sm flex flex-col justify-between gap-xs">
+            <div class="flex items-center justify-between gap-xs">
+              <span data-component-id="badge-error" data-component-type="badge" data-component-variant="error" role="status" class="inline-flex items-center gap-xs px-xs py-xs rounded-xs bg-dark-error-container text-dark-on-error-container">
+                <span class="material-symbols-outlined text-label-sm" aria-hidden="true">error</span>
+                <span data-design-text-token="label-sm" class="font-label text-label-sm">Alerte</span>
+              </span>
+              <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-dark-on-surface-variant tabular-nums">14:34:12</span>
+            </div>
+            <p data-design-text-token="body-sm" class="font-body text-body-sm text-dark-on-surface">
+              Perte paquet QUIC sur pair #07 · reprise 0-RTT.
+            </p>
+          </div>
+
+          <!-- Square Object Badge Card 4: Créé (Draggable) -->
+          <article draggable="true" data-object-name="Condenseur" data-object-img="../../images/obj_atmo_condenser.jpg" data-component-id="card-elevated" data-component-type="card" data-component-variant="elevated" class="draggable-object shrink-0 w-32 bg-dark-surface-container-low border border-dark-outline-variant rounded p-xs flex flex-col gap-xs cursor-grab hover:border-dark-primary transition-colors duration-state-change">
+            <div class="relative w-full aspect-square rounded-xs overflow-hidden bg-dark-surface-container">
+              <img src="images/image_4.png" alt="Condenseur" class="w-full h-full object-cover">
+              <span data-component-id="badge-success" data-component-type="badge" data-component-variant="success" role="status" class="absolute top-xs left-xs inline-flex items-center gap-xs px-xs py-xs rounded-xs bg-success-container text-on-success-container">
+                <span class="material-symbols-outlined text-label-sm" aria-hidden="true">check_circle</span>
+                <span data-design-text-token="label-sm" class="font-label text-label-sm">Créé</span>
+              </span>
+            </div>
+            <div class="flex items-center justify-between gap-xs px-xs">
+              <span data-design-text-token="label-md" class="font-label text-label-md text-dark-on-surface truncate">Condenseur</span>
+              <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-dark-on-surface-variant tabular-nums shrink-0">14:34</span>
+            </div>
+          </article>
+
+          <!-- Server Notification: Debug -->
+          <div class="shrink-0 w-52 bg-dark-surface-container-lowest border border-dark-outline-variant rounded p-sm flex flex-col justify-between gap-xs">
+            <div class="flex items-center justify-between gap-xs">
+              <span class="inline-flex items-center gap-xs px-xs py-xs rounded-xs bg-dark-surface-container text-dark-on-surface-variant">
+                <span class="material-symbols-outlined text-label-sm" aria-hidden="true">bug_report</span>
+                <span data-design-text-token="label-sm" class="font-label text-label-sm">Debug</span>
+              </span>
+              <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-dark-on-surface-variant tabular-nums">14:34:28</span>
+            </div>
+            <p data-design-text-token="mono-xs" class="font-mono text-mono-xs text-dark-on-surface-variant">
+              stream_id=0x14 ack_delay=2.1ms
+            </p>
+          </div>
+
+        </div>
+      </div>
+    </header>
+
+    <!-- MAIN WORKSPACE: 3D WORLD VIEWER + RIGHT ICONIC BORDER RAIL -->
+    <div class="flex-1 flex relative overflow-hidden">
+
+      <!-- MAIN 3D WORLD VIEWER (Drag & Drop target) -->
+      <main id="viewport-3d" class="flex-1 relative overflow-hidden bg-dark-surface-dim select-none">
+
+        <!-- 3D Scene Render -->
+        <img src="images/image_5.png" alt="Scène 3D Habitat Orbital Serre Alpha" class="w-full h-full object-cover pointer-events-none">
+
+        <!-- CAD Perspective Grid Overlay -->
+        <div class="absolute inset-0 cad-grid-overlay pointer-events-none"></div>
+
+        <!-- Drop Zone Highlight Banner (Shown during dragover) -->
+        <div id="drop-indicator" hidden class="absolute inset-lg rounded-md border-2 border-dashed border-dark-primary bg-dark-primary-container/15 flex items-center justify-center pointer-events-none z-20">
+          <div class="px-lg py-md rounded bg-dark-surface-container-lowest border border-dark-primary shadow-md flex items-center gap-sm">
+            <span class="material-symbols-outlined text-title-md text-dark-primary" aria-hidden="true">add_location_alt</span>
+            <span data-design-text-token="title-sm" class="font-title text-title-sm text-dark-on-surface">Déposer l&#39;objet dans le monde 3D</span>
+          </div>
+        </div>
+
+        <!-- Top-Left 3D Viewport Telemetry HUD -->
+        <div class="absolute top-lg left-lg z-10 flex flex-wrap items-center gap-sm">
+          <div class="bg-dark-surface-container-lowest/95 border border-dark-outline-variant rounded px-md py-sm shadow-sm flex items-center gap-md">
+            <div>
+              <h2 data-design-text-token="title-sm" class="font-title text-title-sm text-dark-on-surface">Habitat Orbital — Serre Alpha</h2>
+              <p data-design-text-token="mono-xs" class="font-mono text-mono-xs text-dark-on-surface-variant tabular-nums">Caméra: X 0.0 · Y 1.4 · Z -2.8</p>
+            </div>
+            <span class="h-6 w-px bg-dark-outline-variant"></span>
+            <div class="flex items-center gap-xs text-dark-secondary">
+              <span class="material-symbols-outlined text-title-md" aria-hidden="true">drag_pan</span>
+              <span data-design-text-token="label-md" class="font-label text-label-md text-dark-on-surface">Glisser un objet sur la scène 3D</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Interactive Placed 3D Object Nodes on the Scene -->
+        <div id="scene-objects-layer" class="absolute inset-0 z-10 pointer-events-none">
+          <!-- Placed Node 1 -->
+          <button type="button" style="left: 34%; top: 52%;" class="pointer-events-auto absolute -translate-x-1/2 -translate-y-1/2 group flex flex-col items-center gap-xs rounded-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-dark-primary">
+            <span class="px-sm py-xs rounded-xs bg-dark-surface-container-lowest border border-dark-outline-variant shadow-sm font-mono text-mono-xs text-dark-on-surface group-hover:border-dark-primary">
+              <span data-design-text-token="mono-xs">Dôme Serre #01</span>
+            </span>
+            <span class="w-4 h-4 rounded-full bg-dark-primary border-2 border-dark-surface-container-lowest shadow-md"></span>
+          </button>
+
+          <!-- Placed Node 2 -->
+          <button type="button" style="left: 54%; top: 61%;" class="pointer-events-auto absolute -translate-x-1/2 -translate-y-1/2 group flex flex-col items-center gap-xs rounded-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-dark-primary">
+            <span class="px-sm py-xs rounded-xs bg-dark-surface-container-lowest border border-dark-outline-variant shadow-sm font-mono text-mono-xs text-dark-on-surface group-hover:border-dark-secondary">
+              <span data-design-text-token="mono-xs">Rover Solaire #02</span>
+            </span>
+            <span class="w-4 h-4 rounded-full bg-dark-secondary border-2 border-dark-surface-container-lowest shadow-md"></span>
+          </button>
+        </div>
+
+        <!-- Bottom-Left 3D Axis Gizmo & Camera Controls -->
+        <div class="absolute bottom-lg left-lg z-10 flex items-center gap-sm">
+          <div class="bg-dark-surface-container-lowest/95 border border-dark-outline-variant rounded px-md py-sm shadow-sm flex items-center gap-md">
+            <div class="flex items-center gap-sm font-mono text-mono-xs tabular-nums">
+              <span class="text-dark-primary font-semibold">X +1.0</span>
+              <span class="text-success font-semibold">Y +1.0</span>
+              <span class="text-dark-secondary font-semibold">Z -0.5</span>
+            </div>
+            <span class="h-4 w-px bg-dark-outline-variant"></span>
+            <div class="flex items-center gap-xs">
+              <button type="button" class="px-sm py-xs rounded-xs bg-dark-surface-container text-dark-on-surface font-label text-label-sm hover:bg-dark-surface-container-high">
+                <span data-design-text-token="label-sm">Orbite</span>
+              </button>
+              <button type="button" class="px-sm py-xs rounded-xs bg-dark-surface-container-lowest text-dark-on-surface-variant font-label text-label-sm hover:bg-dark-surface-container-low">
+                <span data-design-text-token="label-sm">Grille</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- BOTTOM-RIGHT UTILITY BUTTON BUBBLES + AI ROBOT BUTTON -->
+        <div class="absolute bottom-lg right-lg z-30 flex items-center gap-sm">
+          <button type="button" aria-label="Recentrer la caméra 3D" title="Recentrer la caméra 3D" class="w-10 h-10 rounded-full bg-dark-surface-container-lowest text-dark-on-surface border border-dark-outline-variant shadow-md inline-flex items-center justify-center hover:bg-dark-surface-container-low transition-colors duration-state-change">
+            <span class="material-symbols-outlined text-title-md" aria-hidden="true">center_focus_strong</span>
+          </button>
+
+          <button type="button" aria-label="Forcer la synchronisation QUIC" title="Synchroniser P2P HTTP/3 QUIC" class="w-10 h-10 rounded-full bg-dark-surface-container-lowest text-dark-secondary border border-dark-outline-variant shadow-md inline-flex items-center justify-center hover:bg-dark-surface-container-low transition-colors duration-state-change">
+            <span class="material-symbols-outlined text-title-md" aria-hidden="true">sync</span>
+          </button>
+
+          <!-- AI BUTTON (Medium Robot Icon) -->
+          <button id="ai-toggle-btn" data-component-id="button-icon-bubble" data-component-type="button" data-component-variant="icon" type="button" aria-label="Ouvrir l&#39;assistant IA" title="Assistant IA Multivers" class="w-12 h-12 rounded-full bg-dark-primary text-dark-on-primary border border-dark-primary shadow-lg inline-flex items-center justify-center hover:bg-dark-primary-container transition-transform duration-state-change hover:scale-105 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-dark-primary">
+            <span class="material-symbols-outlined text-headline-lg" aria-hidden="true">smart_toy</span>
+          </button>
+        </div>
+
+        <!-- AI CHATBOT MODAL (Timestamped, Modern, Integrated Images, Code, Markdown) -->
+        <section id="ai-chat-modal" role="dialog" aria-labelledby="ai-modal-title" class="absolute bottom-20 right-lg z-30 w-96 max-w-[calc(100%-2rem)] rounded-md bg-dark-surface-container-lowest text-dark-on-surface border border-dark-outline-variant shadow-xl flex flex-col overflow-hidden">
+          <!-- Modal Header -->
+          <header class="flex items-center justify-between gap-md px-lg py-md border-b border-dark-outline-variant bg-dark-surface-container-low">
+            <div class="flex items-center gap-sm">
+              <div class="w-8 h-8 rounded-full bg-dark-primary text-dark-on-primary flex items-center justify-center shrink-0">
+                <span class="material-symbols-outlined text-title-md" aria-hidden="true">smart_toy</span>
+              </div>
+              <div>
+                <h2 id="ai-modal-title" data-design-text-token="title-sm" class="font-headline text-title-sm text-dark-on-surface">Assistant Multivers</h2>
+                <p data-design-text-token="mono-xs" class="font-mono text-mono-xs text-dark-on-surface-variant">LLM + Génération 3D · QUIC</p>
+              </div>
+            </div>
+            <button id="ai-close-btn" type="button" aria-label="Fermer l&#39;assistant IA" class="w-8 h-8 rounded-sm inline-flex items-center justify-center text-dark-on-surface-variant hover:bg-dark-surface-container transition-colors duration-state-change">
+              <span class="material-symbols-outlined text-title-md" aria-hidden="true">close</span>
+            </button>
+          </header>
+
+          <!-- Timestamped Chat Messages -->
+          <div id="ai-chat-messages" class="p-md flex flex-col gap-md max-h-96 overflow-y-auto bg-dark-surface">
+
+            <!-- User Message -->
+            <div class="flex flex-col items-end gap-xs">
+              <div class="flex items-center gap-xs">
+                <span data-design-text-token="label-sm" class="font-label text-label-sm text-dark-on-surface-variant">Vous</span>
+                <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-dark-on-surface-variant tabular-nums">14:31:50</span>
+              </div>
+              <div class="max-w-[85%] rounded px-md py-sm bg-dark-primary text-dark-on-primary">
+                <p data-design-text-token="body-sm" class="font-body text-body-sm">
+                  Génère un dôme hydroponique et diffuse le maillage glTF sur les pairs HTTP/3.
+                </p>
+              </div>
+            </div>
+
+            <!-- AI Message with Markdown, Integrated Image, and Code Block -->
+            <div class="flex flex-col items-start gap-xs">
+              <div class="flex items-center gap-xs">
+                <span data-design-text-token="label-sm" class="font-label text-label-sm text-dark-primary">Multivers IA</span>
+                <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-dark-on-surface-variant tabular-nums">14:32:08</span>
+              </div>
+              <div class="w-full rounded px-md py-sm bg-dark-surface-container-lowest border border-dark-outline-variant flex flex-col gap-sm">
+                <div class="font-body text-body-sm text-dark-on-surface flex flex-col gap-xs">
+                  <p data-design-text-token="body-sm">
+                    <strong>Maillage généré :</strong> <code class="font-mono text-mono-xs bg-dark-surface-container px-xs rounded-xs">dome_serre_v2.glb</code> (14 200 triangles).
+                  </p>
+                  <ul class="list-disc pl-lg text-dark-on-surface-variant">
+                    <li><span data-design-text-token="body-sm">Diffusion P2P QUIC vers 4 pairs</span></li>
+                    <li><span data-design-text-token="body-sm">Prêt pour glisser-déposer 3D</span></li>
+                  </ul>
+                </div>
+
+                <!-- Integrated Image inside Chat -->
+                <div class="rounded-sm overflow-hidden border border-dark-outline-variant bg-dark-surface-container-low">
+                  <img src="images/image_1.png" alt="Aperçu 3D Dôme Serre" class="w-full h-28 object-cover">
+                </div>
+
+                <!-- Code Snippet inside Chat -->
+                <pre class="rounded-sm bg-dark-surface-container text-dark-primary border border-dark-outline-variant p-sm overflow-x-auto font-mono text-mono-xs"><code>await quic.broadcast(&#34;mesh/create&#34;, {
+  id: &#34;dome_serre_v2&#34;,
+  pos: [1.2, 0.0, -0.8]
+});</code></pre>
+              </div>
+            </div>
+
+          </div>
+
+          <!-- Chat Input Footer -->
+          <form id="ai-chat-form" class="p-sm border-t border-dark-outline-variant bg-dark-surface-container-lowest flex items-center gap-sm">
+            <input id="ai-chat-input" type="text" placeholder="Demander un objet 3D ou une commande..." class="flex-1 rounded-sm border border-dark-outline-variant bg-dark-surface text-dark-on-surface placeholder:text-dark-on-surface-variant font-body text-body-sm px-md py-sm focus:border-dark-primary focus:ring-1 focus:ring-dark-primary">
+            <button data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="submit" aria-label="Envoyer le message" class="w-9 h-9 rounded-sm bg-dark-primary text-dark-on-primary inline-flex items-center justify-center hover:bg-dark-primary-container transition-colors duration-state-change shrink-0">
+              <span class="material-symbols-outlined text-title-md" aria-hidden="true">send</span>
+            </button>
+          </form>
+        </section>
+
+      </main>
+
+      <!-- CONTEXTUAL DRAWER FOR RIGHT RAIL (Hidden by default; toggles on rail click) -->
+      <aside id="rail-drawer" hidden class="w-72 bg-dark-surface-container-lowest border-l border-dark-outline-variant p-lg flex flex-col gap-md z-20">
+        <div class="flex items-center justify-between border-b border-dark-outline-variant pb-sm">
+          <h2 id="rail-drawer-title" data-design-text-token="title-md" class="font-headline text-title-md text-dark-on-surface">Galerie d&#39;objets</h2>
+          <button id="rail-drawer-close" type="button" aria-label="Fermer le panneau" class="w-7 h-7 rounded-sm inline-flex items-center justify-center text-dark-on-surface-variant hover:bg-dark-surface-container">
+            <span class="material-symbols-outlined text-title-sm" aria-hidden="true">close</span>
+          </button>
+        </div>
+        <div id="rail-drawer-content" class="flex flex-col gap-sm overflow-y-auto">
+          <p data-design-text-token="body-sm" class="font-body text-body-sm text-dark-on-surface-variant">
+            Glissez un objet vers le viewer 3D pour l&#39;instancier sur le réseau P2P.
+          </p>
+        </div>
+      </aside>
+
+      <!-- RIGHT-EDGE VERTICAL ICONIC DOCK -->
+      <nav aria-label="Outils Multivers" class="w-rail-width shrink-0 bg-dark-surface-container-lowest border-l border-dark-outline-variant py-md flex flex-col items-center justify-between z-20">
+        <div class="flex flex-col items-center gap-sm">
+
+          <!-- Galerie d'objets -->
+          <button type="button" data-rail-panel="Galerie d&#39;objets" aria-label="Galerie d&#39;objets" title="Galerie d&#39;objets" class="rail-btn w-10 h-10 rounded-sm bg-dark-surface-container text-dark-primary border border-dark-primary inline-flex items-center justify-center transition-colors duration-state-change">
+            <span class="material-symbols-outlined text-title-md" aria-hidden="true">deployed_code</span>
+          </button>
+
+          <!-- Modèles -->
+          <button type="button" data-rail-panel="Modèles" aria-label="Modèles" title="Modèles" class="rail-btn w-10 h-10 rounded-sm bg-dark-surface-container-lowest text-dark-on-surface-variant border border-transparent hover:bg-dark-surface-container-low hover:text-dark-on-surface inline-flex items-center justify-center transition-colors duration-state-change">
+            <span class="material-symbols-outlined text-title-md" aria-hidden="true">view_in_ar</span>
+          </button>
+
+          <!-- Peers -->
+          <button type="button" data-rail-panel="Peers" aria-label="Peers HTTP/3 QUIC" title="Peers" class="rail-btn w-10 h-10 rounded-sm bg-dark-surface-container-lowest text-dark-on-surface-variant border border-transparent hover:bg-dark-surface-container-low hover:text-dark-on-surface inline-flex items-center justify-center transition-colors duration-state-change">
+            <span class="material-symbols-outlined text-title-md" aria-hidden="true">hub</span>
+          </button>
+
+          <!-- Génération d'objets -->
+          <button type="button" data-rail-panel="Génération d&#39;objets" aria-label="Génération d&#39;objets" title="Génération d&#39;objets" class="rail-btn w-10 h-10 rounded-sm bg-dark-surface-container-lowest text-dark-on-surface-variant border border-transparent hover:bg-dark-surface-container-low hover:text-dark-on-surface inline-flex items-center justify-center transition-colors duration-state-change">
+            <span class="material-symbols-outlined text-title-md" aria-hidden="true">auto_awesome</span>
+          </button>
+
+          <!-- Calques scène -->
+          <button type="button" data-rail-panel="Calques scène" aria-label="Calques scène" title="Calques scène" class="rail-btn w-10 h-10 rounded-sm bg-dark-surface-container-lowest text-dark-on-surface-variant border border-transparent hover:bg-dark-surface-container-low hover:text-dark-on-surface inline-flex items-center justify-center transition-colors duration-state-change">
+            <span class="material-symbols-outlined text-title-md" aria-hidden="true">layers</span>
+          </button>
+
+          <!-- Flux QUIC -->
+          <button type="button" data-rail-panel="Flux QUIC" aria-label="Flux QUIC" title="Flux QUIC" class="rail-btn w-10 h-10 rounded-sm bg-dark-surface-container-lowest text-dark-on-surface-variant border border-transparent hover:bg-dark-surface-container-low hover:text-dark-on-surface inline-flex items-center justify-center transition-colors duration-state-change">
+            <span class="material-symbols-outlined text-title-md" aria-hidden="true">lan</span>
+          </button>
+
+        </div>
+
+        <div class="flex flex-col items-center gap-sm">
+          <button type="button" data-rail-panel="Paramètres" aria-label="Paramètres" title="Paramètres" class="rail-btn w-10 h-10 rounded-sm bg-dark-surface-container-lowest text-dark-on-surface-variant border border-transparent hover:bg-dark-surface-container-low hover:text-dark-on-surface inline-flex items-center justify-center transition-colors duration-state-change">
+            <span class="material-symbols-outlined text-title-md" aria-hidden="true">tune</span>
+          </button>
+        </div>
+      </nav>
+
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      const viewport = document.getElementById('viewport-3d');
+      const dropIndicator = document.getElementById('drop-indicator');
+      const sceneLayer = document.getElementById('scene-objects-layer');
+      const aiToggleBtn = document.getElementById('ai-toggle-btn');
+      const aiModal = document.getElementById('ai-chat-modal');
+      const aiCloseBtn = document.getElementById('ai-close-btn');
+      const aiForm = document.getElementById('ai-chat-form');
+      const aiInput = document.getElementById('ai-chat-input');
+      const aiMessages = document.getElementById('ai-chat-messages');
+      const railDrawer = document.getElementById('rail-drawer');
+      const railDrawerTitle = document.getElementById('rail-drawer-title');
+      const railDrawerClose = document.getElementById('rail-drawer-close');
+      const railBtns = document.querySelectorAll('.rail-btn');
+
+      let draggedObjectName = null;
+
+      document.querySelectorAll('.draggable-object').forEach(function (card) {
+        card.addEventListener('dragstart', function (e) {
+          draggedObjectName = card.getAttribute('data-object-name') || 'Objet 3D';
+          if (e.dataTransfer) {
+            e.dataTransfer.setData('text/plain', draggedObjectName);
+          }
+        });
+      });
+
+      viewport.addEventListener('dragover', function (e) {
+        e.preventDefault();
+        dropIndicator.hidden = false;
+      });
+
+      viewport.addEventListener('dragleave', function (e) {
+        if (!viewport.contains(e.relatedTarget)) {
+          dropIndicator.hidden = true;
+        }
+      });
+
+      viewport.addEventListener('drop', function (e) {
+        e.preventDefault();
+        dropIndicator.hidden = true;
+        const rect = viewport.getBoundingClientRect();
+        const xPct = Math.max(8, Math.min(92, ((e.clientX - rect.left) / rect.width) * 100));
+        const yPct = Math.max(12, Math.min(88, ((e.clientY - rect.top) / rect.height) * 100));
+        const label = draggedObjectName || 'Nouvel objet';
+
+        const pin = document.createElement('button');
+        pin.type = 'button';
+        pin.style.left = xPct + '%';
+        pin.style.top = yPct + '%';
+        pin.className = 'pointer-events-auto absolute -translate-x-1/2 -translate-y-1/2 group flex flex-col items-center gap-xs focus:outline-none';
+        pin.innerHTML =
+          '<span class="px-sm py-xs rounded-xs bg-dark-surface-container-lowest border border-dark-primary shadow-sm font-mono text-mono-xs text-dark-on-surface">' +
+          '<span data-design-text-token="mono-xs">' + label + '</span></span>' +
+          '<span class="w-4 h-4 rounded-full bg-dark-primary border-2 border-dark-surface-container-lowest shadow-md"></span>';
+        sceneLayer.appendChild(pin);
+        draggedObjectName = null;
+      });
+
+      aiToggleBtn.addEventListener('click', function () {
+        aiModal.hidden = !aiModal.hidden;
+      });
+
+      aiCloseBtn.addEventListener('click', function () {
+        aiModal.hidden = true;
+      });
+
+      aiForm.addEventListener('submit', function (e) {
+        e.preventDefault();
+        const text = aiInput.value.trim();
+        if (!text) return;
+
+        const now = new Date();
+        const ts = now.toTimeString().slice(0, 8);
+        const msg = document.createElement('div');
+        msg.className = 'flex flex-col items-end gap-xs';
+        msg.innerHTML =
+          '<div class="flex items-center gap-xs">' +
+          '<span class="font-label text-label-sm text-dark-on-surface-variant">Vous</span>' +
+          '<span class="font-mono text-mono-xs text-dark-on-surface-variant tabular-nums">' + ts + '</span></div>' +
+          '<div class="max-w-[85%] rounded px-md py-sm bg-dark-primary text-dark-on-primary">' +
+          '<p class="font-body text-body-sm">' + text.replace(/</g, '&lt;') + '</p></div>';
+        aiMessages.appendChild(msg);
+        aiInput.value = '';
+        aiMessages.scrollTop = aiMessages.scrollHeight;
+      });
+
+      railBtns.forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          const panel = btn.getAttribute('data-rail-panel');
+          if (!railDrawer.hidden && railDrawerTitle.textContent === panel) {
+            railDrawer.hidden = true;
+            return;
+          }
+          railDrawerTitle.textContent = panel;
+          railDrawer.hidden = false;
+        });
+      });
+
+      railDrawerClose.addEventListener('click', function () {
+        railDrawer.hidden = true;
+      });
+    })();
+  </script>
+
+
+</body></html>

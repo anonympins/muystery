@@ -1,0 +1,8 @@
+conda activate muystery
+pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu124
+pip install imageio einops trimesh
+pip install timm transformers rembg onnxruntime
+pip install omegaconf huggingface_hub rearrange
+pip install pybind11 scikit-build-core cmake
+$env:CL = "/DCCCL_IGNORE_MSVC_TRADITIONAL_PREPROCESSOR_WARNING"
+pip install --no-build-isolation git+https://github.com/tatsy/torchmcubes.git

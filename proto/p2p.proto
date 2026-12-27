@@ -1,0 +1,55 @@
+syntax = "proto3";
+
+package p2p;
+
+service NodeProtocol {
+  // Échange initial de négociation
+  rpc Handshake (HandshakeRequest) returns (HandshakeResponse);
+
+  // Canal bidirectionnel pour le heartbeat, le gossip et les messages
+  rpc StreamChannel (stream NodePacket) returns (stream NodePacket);
+
+  // Appel unitaire pour la récupération ponctuelle des pairs
+  rpc GetPeers (GetPeersRequest) returns (GetPeersResponse);
+}
+
+message HandshakeRequest {
+  string node_id = 1;
+  string endpoint = 2;
+}
+
+message HandshakeResponse {
+  string node_id = 1;
+  bool accepted = 2;
+  repeated string known_peers = 3;
+}
+
+message GetPeersRequest {}
+
+message PeerEntry {
+  string id = 1;
+  string endpoint = 2;
+  float trust = 3;
+  float suspicion = 4;
+}
+
+message GetPeersResponse {
+  repeated PeerEntry peers = 1;
+}
+
+message NodePacket {
+  string sender_id = 1;
+  int64 timestamp = 2;
+  oneof payload {
+    Ping ping = 3;
+    Pong pong = 4;
+    DirectMessage message = 5;
+  }
+}
+
+message Ping {}
+message Pong {}
+message DirectMessage {
+  string id = 1;
+  bytes content = 2;
+}
