@@ -14,11 +14,36 @@ use eframe::egui_wgpu::wgpu::util::DeviceExt;
 use fast_surface_nets::ndshape::{ConstShape, ConstShape3u32};
 use fast_surface_nets::{surface_nets, SurfaceNetsBuffer};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
 const USERNAME_FILE: &str = "local_username.txt";
+const WORLD_SEED_FILE: &str = "world_seed.txt";
+
+pub static WORLD_SEED: AtomicI64 = AtomicI64::new(1337);
+
+pub fn set_world_seed(seed_str: &str) -> i64 {
+    let seed_num = if let Ok(n) = seed_str.trim().parse::<i64>() {
+        n
+    } else {
+        let mut h = 0x123456789abcdef_i64;
+        for b in seed_str.trim().bytes() {
+            h = h.wrapping_mul(31).wrapping_add(b as i64);
+        }
+        h
+    };
+    WORLD_SEED.store(seed_num, Ordering::Relaxed);
+    seed_num
+}
+
+pub fn get_world_seed_offset() -> [f32; 2] {
+    let s = WORLD_SEED.load(Ordering::Relaxed);
+    let ox = (((s.wrapping_mul(1103515245).wrapping_add(12345)) >> 16) % 100000) as f32;
+    let oz = (((s.wrapping_mul(214013).wrapping_add(2531011)) >> 16) % 100000) as f32;
+    [ox, oz]
+}
 
 pub fn count_words_in_username(username: &str) -> usize {
     username
@@ -630,13 +655,17 @@ pub fn sample_rare_material(pos: [f32; 3]) -> Option<RareEssenceKind> {
     let depth = ground_y - pos[1];
 
     if depth > 0.4 && (h % 100) < 38 {
-        match (h / 100) % 5 {
-            0 => Some(RareEssenceKind::Celestial),
-            1 => Some(RareEssenceKind::Amber),
-            2 => Some(RareEssenceKind::Amethyst),
-            3 => Some(RareEssenceKind::Emerald),
-            _ => Some(RareEssenceKind::Ignis),
-        }
+        let biome = sample_biome(pos[0], pos[2]);
+        let essence = match biome {
+            BiomeKind::Snow => RareEssenceKind::Celestial,
+            BiomeKind::Desert => RareEssenceKind::Amber,
+            BiomeKind::Plateau => RareEssenceKind::Amethyst,
+            BiomeKind::Plains => RareEssenceKind::Emerald,
+            BiomeKind::Mountains => {
+                if depth > 3.0 { RareEssenceKind::Ignis } else { RareEssenceKind::Celestial }
+            }
+        };
+        Some(essence)
     } else {
         None
     }
@@ -644,15 +673,525 @@ pub fn sample_rare_material(pos: [f32; 3]) -> Option<RareEssenceKind> {
 
 pub type TerrainGridShape = ConstShape3u32<80, 80, 80>;
 pub const TERRAIN_VOXEL_SCALE: f32 = 0.50;
-pub const TERRAIN_Y_MIN: f32 = -8.0;
+pub const TERRAIN_Y_MIN: f32 = -16.0;
 
-/// Relief géologique procédural continu
+/// Classification scientifique des étages de nuages selon l'altitude troposphérique
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloudAltitudeTier {
+    LowCumulus,
+    MidAltocumulus,
+    HighCirrus,
+}
+
+impl CloudAltitudeTier {
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            CloudAltitudeTier::LowCumulus => "Cumulus (étage bas, LCL plane)",
+            CloudAltitudeTier::MidAltocumulus => "Altocumulus (étage moyen, ondes Kelvin-Helmholtz)",
+            CloudAltitudeTier::HighCirrus => "Cirrus (étage haut, cristaux de glace cisaillés)",
+        }
+    }
+}
+
+pub fn classify_cloud_tier(altitude: f32) -> Option<CloudAltitudeTier> {
+    if altitude >= 18.0 && altitude <= 34.0 {
+        Some(CloudAltitudeTier::LowCumulus)
+    } else if altitude >= 38.0 && altitude <= 56.0 {
+        Some(CloudAltitudeTier::MidAltocumulus)
+    } else if altitude >= 62.0 {
+        Some(CloudAltitudeTier::HighCirrus)
+    } else {
+        None
+    }
+}
+
+/// Échantillonne la densité de lumière solaire passante (transmittance optique) selon les nuages et le relief
+pub fn sample_cloud_overhead_transmittance(wx: f32, wy: f32, wz: f32) -> f32 {
+    let ground_y = procedural_base_height(wx, wz);
+    // Si le joueur est sous terre (en caverne ou crevasse profonde sous le niveau moyen du sol)
+    if wy < ground_y - 1.2 {
+        let cave_d = sample_cave_sdf(wx, wy, wz, ground_y);
+        let crev_d = sample_crevasse_sdf(wx, wy, wz, ground_y);
+        if cave_d < 0.0 {
+            return 0.0; // Dans une galerie / caverne : obscurité totale
+        }
+        if crev_d < 0.0 {
+            // Dans une crevasse ouverte vers le ciel : lumière rasante atténuée selon la profondeur
+            let depth = (ground_y - wy).max(0.0);
+            return (1.0 - depth * 0.06).clamp(0.12, 0.65);
+        }
+    }
+
+    let [ox, oz] = get_world_seed_offset();
+    let sx = wx + ox;
+    let sz = wz + oz;
+
+    let mut direct_sun = 1.0f32;
+
+    // 1. Étage inférieur : Cumulus (base à 22.0 m, sommets jusqu'à ~34 m)
+    if wy < 34.0 {
+        let c1 = (sx * 0.028).sin() * (sz * 0.028).cos();
+        let c2 = (sx * 0.055 + 1.2).cos() * (sz * 0.055 - 0.7).sin();
+        let core = c1 + 0.5 * c2;
+        if core > 0.28 {
+            let cumulus_factor = ((core - 0.28) * 3.0).clamp(0.0, 1.0);
+            // Les cumulus convectifs denses bloquent jusqu'à 82% de la lumière solaire directe
+            direct_sun *= 1.0 - cumulus_factor * 0.82;
+        }
+    }
+
+    // 2. Étage moyen : Altocumulus (44.0 m)
+    if wy < 54.0 {
+        let wave1 = (sx * 0.065 + sz * 0.038).cos();
+        let wave2 = (sx * 0.042 - sz * 0.060).cos();
+        let khw = 0.55 * wave1 + 0.45 * wave2;
+        if khw > 0.08 {
+            let alto_factor = ((khw - 0.08) * 2.5).clamp(0.0, 1.0);
+            // Les altocumulus bloquent environ 45% de la lumière directe
+            direct_sun *= 1.0 - alto_factor * 0.45;
+        }
+    }
+
+    // 3. Étage supérieur : Cirrus (72.0 m)
+    if wy < 80.0 {
+        let wind_angle = 0.65f32;
+        let cos_w = wind_angle.cos();
+        let sin_w = wind_angle.sin();
+        let u_wind = sx * cos_w + sz * sin_w;
+        let v_trans = -sx * sin_w + sz * cos_w;
+        let f1 = (u_wind * 0.012).sin() * (v_trans * 0.14).cos();
+        let f2 = (u_wind * 0.024 + 1.1).cos() * (v_trans * 0.26).sin() * 0.5;
+        let cirrus_density = f1 + f2;
+        if cirrus_density > 0.12 {
+            let cirrus_factor = ((cirrus_density - 0.12) * 2.0).clamp(0.0, 1.0);
+            // Les cirrus de glace bloquent seulement 18% de la lumière
+            direct_sun *= 1.0 - cirrus_factor * 0.18;
+        }
+    }
+
+    direct_sun.clamp(0.0, 1.0)
+}
+
+/// Échantillonne la hauteur de sommet des plateformes de cumulus de basse altitude
+pub fn sample_cumulus_platform_height(wx: f32, wz: f32) -> Option<f32> {
+    let [ox, oz] = get_world_seed_offset();
+    let sx = wx + ox;
+    let sz = wz + oz;
+    let c1 = (sx * 0.028).sin() * (sz * 0.028).cos();
+    let c2 = (sx * 0.055 + 1.2).cos() * (sz * 0.055 - 0.7).sin();
+    let core = c1 + 0.5 * c2;
+    if core > 0.28 {
+        let base_y = 22.0f32;
+        let turb = (sx * 0.18).sin() * (sz * 0.18).cos() * 0.8;
+        let height_boost = (core - 0.28) * 11.5 + turb;
+        Some(base_y + height_boost)
+    } else {
+        None
+    }
+}
+
+/// Génère le maillage GPU des nuages calculé selon les lois physiques des 3 étages d'altitude
+pub fn generate_scientific_cloud_mesh(device: &wgpu::Device, center_pos: [f32; 3]) -> (wgpu::Buffer, wgpu::Buffer, u32) {
+    let mut vertices: Vec<GpuVertex> = Vec::with_capacity(4096);
+    let mut indices: Vec<u32> = Vec::with_capacity(8192);
+
+    let mut add_quad = |p0: [f32; 3], p1: [f32; 3], p2: [f32; 3], p3: [f32; 3], n: [f32; 3], c: [f32; 3]| {
+        let start = vertices.len() as u32;
+        vertices.push(GpuVertex { position: p0, normal: n, color: c });
+        vertices.push(GpuVertex { position: p1, normal: n, color: c });
+        vertices.push(GpuVertex { position: p2, normal: n, color: c });
+        vertices.push(GpuVertex { position: p3, normal: n, color: c });
+        indices.extend_from_slice(&[start, start + 1, start + 2, start, start + 2, start + 3]);
+    };
+
+    let snap_x = (center_pos[0] / 16.0).floor() * 16.0;
+    let snap_z = (center_pos[2] / 16.0).floor() * 16.0;
+    let [ox, oz] = get_world_seed_offset();
+
+    // 1. Étage inférieur (0-2 km équivalent) : Cumulus à base plane LCL et dômes convectifs en chou-fleur
+    let cumulus_step = 7.0f32;
+    let cumulus_extent = 126.0f32;
+    let base_lcl_y = 22.0f32;
+    let mut z = snap_z - cumulus_extent;
+    while z < snap_z + cumulus_extent {
+        let mut x = snap_x - cumulus_extent;
+        while x < snap_x + cumulus_extent {
+            let sx = x + ox;
+            let sz = z + oz;
+            let c1 = (sx * 0.028).sin() * (sz * 0.028).cos();
+            let c2 = (sx * 0.055 + 1.2).cos() * (sz * 0.055 - 0.7).sin();
+            let core = c1 + 0.5 * c2;
+
+            if core > 0.28 {
+                let p00_y = sample_cumulus_platform_height(x, z).unwrap_or(base_lcl_y);
+                let p10_y = sample_cumulus_platform_height(x + cumulus_step, z).unwrap_or(base_lcl_y);
+                let p11_y = sample_cumulus_platform_height(x + cumulus_step, z + cumulus_step).unwrap_or(base_lcl_y);
+                let p01_y = sample_cumulus_platform_height(x, z + cumulus_step).unwrap_or(base_lcl_y);
+
+                let sunlit_top_color = [0.98, 0.98, 1.0];
+                let shaded_bottom_color = [0.65, 0.68, 0.74];
+
+                // Base plane LCL strictement horizontale (fond sombre plat)
+                add_quad(
+                    [x, base_lcl_y, z],
+                    [x + cumulus_step, base_lcl_y, z],
+                    [x + cumulus_step, base_lcl_y, z + cumulus_step],
+                    [x, base_lcl_y, z + cumulus_step],
+                    [0.0, -1.0, 0.0],
+                    shaded_bottom_color,
+                );
+
+                // Sommet bourgeonnant convectif en chou-fleur
+                add_quad(
+                    [x, p00_y, z],
+                    [x, p01_y, z + cumulus_step],
+                    [x + cumulus_step, p11_y, z + cumulus_step],
+                    [x + cumulus_step, p10_y, z],
+                    [0.0, 1.0, 0.0],
+                    sunlit_top_color,
+                );
+
+                // Flancs latéraux convexes du cumulus
+                add_quad([x, base_lcl_y, z], [x, p00_y, z], [x + cumulus_step, p10_y, z], [x + cumulus_step, base_lcl_y, z], [0.0, 0.2, -1.0], [0.88, 0.90, 0.95]);
+                add_quad([x + cumulus_step, base_lcl_y, z + cumulus_step], [x + cumulus_step, p11_y, z + cumulus_step], [x, p01_y, z + cumulus_step], [x, base_lcl_y, z + cumulus_step], [0.0, 0.2, 1.0], [0.88, 0.90, 0.95]);
+                add_quad([x, base_lcl_y, z + cumulus_step], [x, p01_y, z + cumulus_step], [x, p00_y, z], [x, base_lcl_y, z], [-1.0, 0.2, 0.0], [0.82, 0.85, 0.90]);
+                add_quad([x + cumulus_step, base_lcl_y, z], [x + cumulus_step, p10_y, z], [x + cumulus_step, p11_y, z + cumulus_step], [x + cumulus_step, base_lcl_y, z + cumulus_step], [1.0, 0.2, 0.0], [0.92, 0.93, 0.98]);
+            }
+            x += cumulus_step;
+        }
+        z += cumulus_step;
+    }
+
+    // 2. Étage moyen (2-6 km équivalent) : Altocumulus sous ondes de gravité Kelvin-Helmholtz (rouleaux moutonnés)
+    let alto_step = 10.0f32;
+    let alto_extent = 160.0f32;
+    let alto_mid_y = 44.0f32;
+    let mut az = snap_z - alto_extent;
+    while az < snap_z + alto_extent {
+        let mut ax = snap_x - alto_extent;
+        while ax < snap_x + alto_extent {
+            let sax = ax + ox;
+            let saz = az + oz;
+            let wave1 = (sax * 0.065 + saz * 0.038).cos();
+            let wave2 = (sax * 0.042 - saz * 0.060).cos();
+            let khw = 0.55 * wave1 + 0.45 * wave2;
+
+            if khw > 0.08 {
+                let sample_alto_y = |px: f32, pz: f32| -> f32 {
+                    let spx = px + ox;
+                    let spz = pz + oz;
+                    let w1 = (spx * 0.065 + spz * 0.038).cos();
+                    let w2 = (spx * 0.042 - spz * 0.060).cos();
+                    let k = 0.55 * w1 + 0.45 * w2;
+                    let ripple = (px * 0.16).sin() * (pz * 0.16).cos() * 0.4;
+                    alto_mid_y + (k - 0.08) * 2.2 + ripple
+                };
+
+                let y00 = sample_alto_y(ax, az);
+                let y10 = sample_alto_y(ax + alto_step, az);
+                let y11 = sample_alto_y(ax + alto_step, az + alto_step);
+                let y01 = sample_alto_y(ax, az + alto_step);
+
+                let pearl_color = [0.91, 0.93, 0.97];
+                add_quad(
+                    [ax, y00, az],
+                    [ax, y01, az + alto_step],
+                    [ax + alto_step, y11, az + alto_step],
+                    [ax + alto_step, y10, az],
+                    [0.0, 1.0, 0.0],
+                    pearl_color,
+                );
+            }
+            ax += alto_step;
+        }
+        az += alto_step;
+    }
+
+    // 3. Étage supérieur (6-12 km équivalent) : Cirrus fibratus et uncinus (cristaux de glace cisaillés par le jet-stream)
+    let cirrus_step = 14.0f32;
+    let cirrus_extent = 210.0f32;
+    let cirrus_high_y = 72.0f32;
+    let wind_angle = 0.65f32;
+    let cos_w = wind_angle.cos();
+    let sin_w = wind_angle.sin();
+
+    let mut cz = snap_z - cirrus_extent;
+    while cz < snap_z + cirrus_extent {
+        let mut cx = snap_x - cirrus_extent;
+        while cx < snap_x + cirrus_extent {
+            let scx = cx + ox;
+            let scz = cz + oz;
+            let u_wind = scx * cos_w + scz * sin_w;
+            let v_trans = -scx * sin_w + scz * cos_w;
+            let f1 = (u_wind * 0.012).sin() * (v_trans * 0.14).cos();
+            let f2 = (u_wind * 0.024 + 1.1).cos() * (v_trans * 0.26).sin() * 0.5;
+            let cirrus_density = f1 + f2;
+
+            if cirrus_density > 0.12 {
+                let sample_cirrus_pos = |px: f32, pz: f32| -> [f32; 3] {
+                    let uw = (px + ox) * cos_w + (pz + oz) * sin_w;
+                    let hook = -((uw * 0.02).sin() * 1.8);
+                    [px + hook * sin_w, cirrus_high_y + hook * 0.4, pz + hook * cos_w]
+                };
+
+                let p00 = sample_cirrus_pos(cx, cz);
+                let p10 = sample_cirrus_pos(cx + cirrus_step, cz);
+                let p11 = sample_cirrus_pos(cx + cirrus_step, cz + cirrus_step);
+                let p01 = sample_cirrus_pos(cx, cz + cirrus_step);
+
+                let ice_crystal_color = [0.94, 0.96, 1.0];
+                add_quad(p00, p01, p11, p10, [0.0, 1.0, 0.0], ice_crystal_color);
+            }
+            cx += cirrus_step;
+        }
+        cz += cirrus_step;
+    }
+
+    let v_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("clouds_vbuf"),
+        contents: bytemuck::cast_slice(&vertices),
+        usage: wgpu::BufferUsages::VERTEX,
+    });
+    let i_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("clouds_ibuf"),
+        contents: bytemuck::cast_slice(&indices),
+        usage: wgpu::BufferUsages::INDEX,
+    });
+    (v_buf, i_buf, indices.len() as u32)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum BiomeKind {
+    Plains,
+    Desert,
+    Snow,
+    Plateau,
+    Mountains,
+}
+
+impl BiomeKind {
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            BiomeKind::Plains => "Plaine",
+            BiomeKind::Desert => "Désert de sable",
+            BiomeKind::Snow => "Neige et toundra",
+            BiomeKind::Plateau => "Plateau",
+            BiomeKind::Mountains => "Montagnes",
+        }
+    }
+}
+
+/// Échantillonne le biome naturel selon les coordonnées mondiales du chunk
+pub fn sample_biome(world_x: f32, world_z: f32) -> BiomeKind {
+    let [ox, oz] = get_world_seed_offset();
+    let sx = world_x + ox;
+    let sz = world_z + oz;
+    let temp = (sx * 0.007).sin() * 0.5 + (sz * 0.009).cos() * 0.5;
+    let humidity = ((sx + 120.0) * 0.008).cos() * 0.5 + ((sz - 80.0) * 0.006).sin() * 0.5;
+    let relief = ((sx * 0.012).cos() * (sz * 0.012).sin()).abs();
+
+    if relief > 0.44 && temp < 0.25 {
+        BiomeKind::Mountains
+    } else if temp < -0.22 {
+        BiomeKind::Snow
+    } else if temp > 0.22 && humidity < 0.0 {
+        BiomeKind::Desert
+    } else if relief > 0.28 {
+        BiomeKind::Plateau
+    } else {
+        BiomeKind::Plains
+    }
+}
+
+/// Relief géologique procédural continu adapté aux biomes naturels
 pub fn procedural_base_height(world_x: f32, world_z: f32) -> f32 {
+    let [ox, oz] = get_world_seed_offset();
+    let sx = world_x + ox;
+    let sz = world_z + oz;
+    let biome = sample_biome(world_x, world_z);
     let scale1 = 0.032f32;
     let scale2 = 0.085f32;
-    let h1 = (world_x * scale1).sin() * (world_z * scale1).cos() * 1.8;
-    let h2 = ((world_x + 12.0) * scale2).cos() * ((world_z - 8.0) * scale2).sin() * 0.6;
-    h1 + h2
+    let base_wave = (sx * scale1).sin() * (sz * scale1).cos() * 1.5;
+    let micro_wave = ((sx + 12.0) * scale2).cos() * ((sz - 8.0) * scale2).sin() * 0.5;
+    let base = base_wave + micro_wave;
+
+    match biome {
+        BiomeKind::Plains => base * 0.8 + 1.0,
+        BiomeKind::Desert => {
+            let dune = (sx * 0.025 + (sz * 0.015).sin() * 1.8).sin() * 2.2;
+            base * 0.4 + dune + 0.8
+        }
+        BiomeKind::Snow => {
+            let peak = (sx * 0.042).cos() * (sz * 0.042).sin() * 3.4;
+            base * 1.1 + peak + 5.5
+        }
+        BiomeKind::Plateau => {
+            let raw_h = (sx * 0.028).sin() * 3.5 + (sz * 0.028).cos() * 3.5 + 5.0;
+            let terraced = (raw_h * 0.5).floor() * 2.0;
+            terraced + base * 0.2
+        }
+        BiomeKind::Mountains => {
+            let ridge1 = 1.0 - ((sx * 0.03).sin() * (sz * 0.03).cos()).abs();
+            let ridge2 = 1.0 - (((sx + 25.0) * 0.06).cos() * ((sz - 15.0) * 0.06).sin()).abs();
+            let ridge = (ridge1 * 6.0 + ridge2 * 3.8).powf(1.15);
+            base * 0.5 + ridge + 2.0
+        }
+    }
+}
+
+/// Échantillonne le champ de distance signée des galeries, grottes et cavernes 3D
+#[inline]
+pub fn sample_cave_sdf(wx: f32, wy: f32, wz: f32, ground_y: f32) -> f32 {
+    if wy > ground_y - 1.8 || wy < TERRAIN_Y_MIN + 0.8 {
+        return 10.0;
+    }
+    let [ox, oz] = get_world_seed_offset();
+    let wx = wx + ox;
+    let wz = wz + oz;
+
+    // Réseau de galeries 3D supérieures
+    let g1 = (wx * 0.11).sin() * (wy * 0.15).cos() + (wz * 0.11).sin();
+    let g2 = (wx * 0.11 + 1.2).cos() * (wz * 0.11 - 0.7).cos() + (wy * 0.13).sin();
+    let upper_gallery = (g1 * g1 + g2 * g2).sqrt();
+
+    // Réseau de galeries 3D profondes et tortueuses
+    let g3 = ((wx + 45.0) * 0.08).cos() * ((wz - 35.0) * 0.08).sin() + ((wy + 4.0) * 0.12).cos();
+    let g4 = ((wx + 45.0) * 0.08).sin() + ((wz - 35.0) * 0.08).cos() * ((wy + 4.0) * 0.14).sin();
+    let deep_gallery = (g3 * g3 + g4 * g4).sqrt();
+
+    // Puits obliques et boyaux de raccordement vertical entre niveaux
+    let shaft_phase = (wx * 0.07).sin() * 3.5 + (wz * 0.07).cos() * 3.5;
+    let shaft_dist = ((wx * 0.12).cos().powi(2) + (wz * 0.12).sin().powi(2)).sqrt() * 0.65
+        + ((wy - shaft_phase) * 0.08).sin().abs() * 0.25;
+
+    // Grandes salles et cavernes souterraines karstiques
+    let chamber = ((wx * 0.042).sin() * (wy * 0.06).cos() * (wz * 0.042).sin()).abs();
+
+    // Concrétions, stalactites/stalagmites et rugosité des parois
+    let wall_karst = (wx * 0.32).sin() * (wy * 0.48).cos() * (wz * 0.32).sin() * 0.14
+        + (wx * 0.65).cos() * (wz * 0.65).sin() * 0.07;
+
+    let gallery_radius = 0.40 + (wy * 0.1).sin() * 0.08;
+
+    let d_upper = (upper_gallery + wall_karst) - gallery_radius;
+    let d_deep = (deep_gallery + wall_karst) - (gallery_radius + 0.05);
+    let d_shaft = (shaft_dist + wall_karst) - 0.34;
+
+    let min_tunnel = d_upper.min(d_deep).min(d_shaft);
+
+    if min_tunnel < 0.0 {
+        min_tunnel
+    } else if chamber > 0.38 {
+        let chamber_dist = -(chamber - 0.38) * 2.8 + wall_karst;
+        chamber_dist.min(min_tunnel)
+    } else {
+        10.0
+    }
+}
+
+/// Échantillonne le champ de distance signée des failles tectoniques et crevasses verticales escarpées
+#[inline]
+pub fn sample_crevasse_sdf(wx: f32, wy: f32, wz: f32, ground_y: f32) -> f32 {
+    let fault_scale = 0.018f32;
+    let [ox, oz] = get_world_seed_offset();
+    let wx = wx + ox;
+    let wz = wz + oz;
+    // Ligne de faille tortueuse et fracturée
+    let fault_line = (wx * fault_scale).sin() * 12.0
+        + (wz * 0.006).cos() * 6.0
+        + (wx * 0.07).sin() * 2.2
+        + (wz * 0.09).cos() * 1.2;
+    let raw_dist = wz * fault_scale * 15.0 - fault_line;
+    let dist_to_fault = raw_dist.abs();
+    let side_sign = if raw_dist >= 0.0 { 1.0f32 } else { -1.0f32 };
+
+    let crevasse_depth = 15.5f32;
+    let floor_relief = (wx * 0.3).cos() * (wz * 0.3).sin() * 1.4;
+    let floor_y = (ground_y - crevasse_depth + floor_relief).max(TERRAIN_Y_MIN + 0.5);
+
+    if wy <= ground_y + 0.6 && wy >= floor_y {
+        let depth_factor = ((ground_y - wy) / crevasse_depth).clamp(0.0, 1.0);
+        let base_half_width = 1.85 - depth_factor * 0.35;
+
+        // Étagères, corniches et marches rocheuses étagées pour escalade / descente
+        let step_height = 1.30f32;
+        let tier = ((wy + 100.0) / step_height).floor();
+        let tier_frac = (wy + 100.0) / step_height - tier;
+
+        // Alternance des prises et corniches selon le côté de la faille
+        let is_shelf_side = if (tier as i32) % 2 == 0 { side_sign > 0.0 } else { side_sign < 0.0 };
+        let mut shelf_protrusion = 0.0f32;
+        if is_shelf_side {
+            // Profil de marche aplatie au sommet pour servir de marchepied stable
+            let ledge_profile = (tier_frac * std::f32::consts::PI).sin().powf(0.55);
+            let local_variation = ((wx * 0.22 + tier * 1.4).sin() * 0.25 + 0.75).clamp(0.4, 1.0);
+            shelf_protrusion = ledge_profile * 0.72 * local_variation;
+        }
+
+        // Irrégularités et rugosité rocheuse naturelle des parois
+        let wall_roughness = (wx * 0.35).sin() * (wy * 0.45).cos() * 0.28
+            + (wz * 0.40).cos() * (wy * 0.25).sin() * 0.22;
+
+        let effective_half_width = (base_half_width - shelf_protrusion + wall_roughness).max(0.45);
+
+        let edge_dist = dist_to_fault - effective_half_width;
+        let floor_dist = floor_y - wy;
+        edge_dist.max(floor_dist)
+    } else {
+        10.0
+    }
+}
+
+pub fn sample_biome_surface_color(biome: BiomeKind) -> [f32; 3] {
+    match biome {
+        BiomeKind::Plains => [0.18, 0.68, 0.28],
+        BiomeKind::Desert => [0.89, 0.76, 0.42],
+        BiomeKind::Snow => [0.93, 0.95, 0.98],
+        BiomeKind::Plateau => [0.76, 0.46, 0.31],
+        BiomeKind::Mountains => [0.55, 0.57, 0.60],
+    }
+}
+
+pub fn sample_biome_color(pos: [f32; 3], ground_y: f32, biome: BiomeKind) -> [f32; 3] {
+    let depth = ground_y - pos[1];
+    let wy = pos[1];
+
+    match biome {
+        BiomeKind::Plains => {
+            if depth <= 0.35 { [0.18, 0.68, 0.28] }
+            else if depth <= 1.8 { [0.44, 0.30, 0.16] }
+            else if depth <= 4.5 { [0.34, 0.31, 0.29] }
+            else { [0.21, 0.22, 0.25] }
+        }
+        BiomeKind::Desert => {
+            if depth <= 0.50 { [0.89, 0.76, 0.42] }
+            else if depth <= 2.2 { [0.78, 0.58, 0.34] }
+            else if depth <= 5.0 { [0.55, 0.40, 0.28] }
+            else { [0.38, 0.25, 0.20] }
+        }
+        BiomeKind::Snow => {
+            if depth <= 0.45 { [0.93, 0.95, 0.98] }
+            else if depth <= 1.6 { [0.68, 0.80, 0.89] }
+            else if depth <= 4.8 { [0.38, 0.40, 0.44] }
+            else { [0.20, 0.22, 0.26] }
+        }
+        BiomeKind::Plateau => {
+            if depth <= 0.35 {
+                [0.76, 0.46, 0.31]
+            } else {
+                let band = ((wy * 1.6).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+                if band > 0.5 { [0.72, 0.38, 0.24] }
+                else if depth <= 4.5 { [0.82, 0.68, 0.50] }
+                else { [0.35, 0.26, 0.23] }
+            }
+        }
+        BiomeKind::Mountains => {
+            if wy > 12.0 && depth <= 0.45 { [0.94, 0.96, 0.98] }
+            else if depth <= 0.40 { [0.48, 0.50, 0.53] }
+            else if depth <= 3.5 { [0.36, 0.37, 0.40] }
+            else { [0.22, 0.23, 0.26] }
+        }
+    }
 }
 
 pub const TERRAIN_CHUNK_WORLD_SIZE: f32 = 24.0;
@@ -832,6 +1371,7 @@ pub struct VoxelMeshResult {
 }
 
 pub struct VoxelTerrain {
+    pub current_seed: String,
     pub slabs: Vec<TerrainSlab>,
     pub slab_neighbors: Vec<SlabNeighbors>,
     pub gpu_mesh: Option<(wgpu::Buffer, wgpu::Buffer, u32)>,
@@ -850,11 +1390,12 @@ pub struct VoxelTerrain {
 }
 
 impl VoxelTerrain {
-    pub fn new() -> Self {
+    pub fn new(seed: &str) -> Self {
         let (mesh_sender, mesh_receiver) = std::sync::mpsc::channel();
-        let slabs = Self::load_persisted_chunks();
+        let slabs = Self::load_persisted_chunks(seed);
         let slab_neighbors = compute_slab_neighbors(&slabs);
         Self {
+            current_seed: seed.to_string(),
             slabs,
             slab_neighbors,
             gpu_mesh: None,
@@ -873,13 +1414,17 @@ impl VoxelTerrain {
         }
     }
 
-    pub fn chunk_file_path(chunk_coord: [i32; 2]) -> std::path::PathBuf {
-        std::path::Path::new(TERRAIN_CHUNKS_DIR).join(format!("chunk_{}_{}.bin", chunk_coord[0], chunk_coord[1]))
+    pub fn chunk_file_path(chunk_coord: [i32; 2], seed: &str) -> std::path::PathBuf {
+        let safe_seed: String = seed.chars().filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-').collect();
+        let effective_seed = if safe_seed.is_empty() { "1337" } else { &safe_seed };
+        std::path::Path::new(TERRAIN_CHUNKS_DIR)
+            .join(effective_seed)
+            .join(format!("chunk_{}_{}.bin", chunk_coord[0], chunk_coord[1]))
     }
 
     pub fn save_chunk(&self, chunk_coord: [i32; 2]) {
         let slabs = self.get_slabs_in_chunk(chunk_coord);
-        let path = Self::chunk_file_path(chunk_coord);
+        let path = Self::chunk_file_path(chunk_coord, &self.current_seed);
         if slabs.is_empty() {
             if path.exists() {
                 let _ = std::fs::remove_file(&path);
@@ -887,7 +1432,9 @@ impl VoxelTerrain {
             return;
         }
 
-        let _ = std::fs::create_dir_all(TERRAIN_CHUNKS_DIR);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
         let mut data = Vec::with_capacity(8 + slabs.len() * 21);
         data.extend_from_slice(b"MTC1");
         data.extend_from_slice(&(slabs.len() as u32).to_le_bytes());
@@ -901,9 +1448,11 @@ impl VoxelTerrain {
         }
     }
 
-    pub fn load_persisted_chunks() -> Vec<TerrainSlab> {
+    pub fn load_persisted_chunks(seed: &str) -> Vec<TerrainSlab> {
+        let safe_seed: String = seed.chars().filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-').collect();
+        let effective_seed = if safe_seed.is_empty() { "1337" } else { &safe_seed };
         let mut slabs = Vec::new();
-        let dir = std::path::Path::new(TERRAIN_CHUNKS_DIR);
+        let dir = std::path::Path::new(TERRAIN_CHUNKS_DIR).join(effective_seed);
         if let Ok(entries) = std::fs::read_dir(dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
@@ -927,6 +1476,18 @@ impl VoxelTerrain {
         slabs
     }
 
+    pub fn switch_seed(&mut self, new_seed: &str) {
+        self.current_seed = new_seed.to_string();
+        self.slabs = Self::load_persisted_chunks(new_seed);
+        self.slab_neighbors = compute_slab_neighbors(&self.slabs);
+        self.current_vertices.clear();
+        self.current_indices.clear();
+        self.gpu_mesh = None;
+        self.needs_gpu_reupload = false;
+        self.is_dirty = true;
+        self.target_version = self.target_version.wrapping_add(1);
+    }
+
     pub fn recompute_neighbors(&mut self) {
         self.slab_neighbors = compute_slab_neighbors(&self.slabs);
     }
@@ -934,6 +1495,15 @@ impl VoxelTerrain {
     pub fn sample_sdf(&self, world_pos: [f32; 3]) -> f32 {
         let ground_y = procedural_base_height(world_pos[0], world_pos[2]);
         let mut val = world_pos[1] - ground_y;
+
+        let cave_d = sample_cave_sdf(world_pos[0], world_pos[1], world_pos[2], ground_y);
+        if cave_d < 0.0 {
+            val = val.max(-cave_d);
+        }
+        let crev_d = sample_crevasse_sdf(world_pos[0], world_pos[1], world_pos[2], ground_y);
+        if crev_d < 0.0 {
+            val = val.max(-crev_d);
+        }
 
         for (slab, &neighbors) in self.slabs.iter().zip(&self.slab_neighbors) {
             let h_bound = slab.half_size.max(slab.half_height) + 0.15;
@@ -954,7 +1524,7 @@ impl VoxelTerrain {
 
     pub fn sample_height(&self, world_x: f32, world_z: f32) -> f32 {
         let base_y = procedural_base_height(world_x, world_z);
-        let mut max_y = base_y + 4.0;
+        let mut max_y = base_y + 6.0;
         for s in &self.slabs {
             if s.op == TerrainOpKind::Fill {
                 let top = s.center[1] + s.half_height;
@@ -963,7 +1533,7 @@ impl VoxelTerrain {
         }
         let mut y = max_y + 1.0;
         let min_y = TERRAIN_Y_MIN;
-        let step = 0.05f32;
+        let step = 0.10f32;
         while y >= min_y {
             let val = self.sample_sdf([world_x, y, world_z]);
             if val <= 0.0 {
@@ -1064,17 +1634,9 @@ impl VoxelTerrain {
         }
 
         let base_y = procedural_base_height(cx, cz);
-        let depth = base_y - cy;
-        let rock_color = if depth <= 0.25 {
-            [0.48, 0.32, 0.18]
-        } else if depth <= 1.8 {
-            [0.48, 0.32, 0.18]
-        } else if depth <= 4.5 {
-            [0.34, 0.31, 0.29]
-        } else {
-            [0.21, 0.22, 0.25]
-        };
-        let grass_color = [0.18, 0.68, 0.28];
+        let biome = sample_biome(cx, cz);
+        let rock_color = sample_biome_color([cx, cy, cz], base_y, biome);
+        let grass_color = sample_biome_surface_color(biome);
 
         let mut add_quad = |p0: [f32; 3], p1: [f32; 3], p2: [f32; 3], p3: [f32; 3], normal: [f32; 3], color: [f32; 3]| {
             let start = self.current_vertices.len() as u32;
@@ -1087,19 +1649,19 @@ impl VoxelTerrain {
 
         match slab.op {
             TerrainOpKind::Dig => {
-                add_quad([min_x, min_y, min_z], [max_x, min_y, min_z], [max_x, min_y, max_z], [min_x, min_y, max_z], [0.0, 1.0, 0.0], rock_color);
+                add_quad([min_x, min_y, min_z], [min_x, min_y, max_z], [max_x, min_y, max_z], [max_x, min_y, min_z], [0.0, 1.0, 0.0], rock_color);
                 add_quad([min_x, min_y, min_z], [min_x, min_y, max_z], [min_x, max_y, max_z], [min_x, max_y, min_z], [1.0, 0.0, 0.0], rock_color);
-                add_quad([max_x, min_y, max_z], [max_x, min_y, min_z], [max_x, max_y, min_z], [max_x, max_y, max_z], [-1.0, 0.0, 0.0], rock_color);
-                add_quad([max_x, min_y, min_z], [min_x, min_y, min_z], [min_x, max_y, min_z], [max_x, max_y, min_z], [0.0, 0.0, 1.0], rock_color);
-                add_quad([min_x, min_y, max_z], [max_x, min_y, max_z], [max_x, max_y, max_z], [min_x, max_y, max_z], [0.0, 0.0, -1.0], rock_color);
+                add_quad([max_x, min_y, max_z], [max_x, max_y, max_z], [max_x, max_y, min_z], [max_x, min_y, min_z], [-1.0, 0.0, 0.0], rock_color);
+                add_quad([max_x, min_y, min_z], [max_x, max_y, min_z], [min_x, max_y, min_z], [min_x, min_y, min_z], [0.0, 0.0, 1.0], rock_color);
+                add_quad([min_x, min_y, max_z], [min_x, max_y, max_z], [max_x, max_y, max_z], [max_x, min_y, max_z], [0.0, 0.0, -1.0], rock_color);
             }
             TerrainOpKind::Fill => {
                 add_quad([min_x, max_y, min_z], [min_x, max_y, max_z], [max_x, max_y, max_z], [max_x, max_y, min_z], [0.0, 1.0, 0.0], grass_color);
                 add_quad([min_x, min_y, max_z], [min_x, min_y, min_z], [max_x, min_y, min_z], [max_x, min_y, max_z], [0.0, -1.0, 0.0], rock_color);
-                add_quad([min_x, min_y, min_z], [min_x, max_y, min_z], [min_x, max_y, max_z], [min_x, min_y, max_z], [-1.0, 0.0, 0.0], rock_color);
-                add_quad([max_x, min_y, max_z], [max_x, max_y, max_z], [max_x, max_y, min_z], [max_x, min_y, min_z], [1.0, 0.0, 0.0], rock_color);
+                add_quad([min_x, min_y, max_z], [min_x, max_y, max_z], [min_x, max_y, min_z], [min_x, min_y, min_z], [-1.0, 0.0, 0.0], rock_color);
+                add_quad([max_x, min_y, min_z], [max_x, max_y, min_z], [max_x, max_y, max_z], [max_x, min_y, max_z], [1.0, 0.0, 0.0], rock_color);
                 add_quad([min_x, min_y, min_z], [max_x, min_y, min_z], [max_x, max_y, min_z], [min_x, max_y, min_z], [0.0, 0.0, -1.0], rock_color);
-                add_quad([max_x, min_y, max_z], [min_x, min_y, max_z], [min_x, max_y, max_z], [max_x, max_y, max_z], [0.0, 0.0, 1.0], rock_color);
+                add_quad([max_x, min_y, max_z], [max_x, max_y, max_z], [min_x, max_y, max_z], [min_x, min_y, max_z], [0.0, 0.0, 1.0], rock_color);
             }
         }
     }
@@ -1289,6 +1851,14 @@ impl VoxelTerrain {
                             let y_offset = z_local * 6400 + y * 80;
                             for x in 0..80 {
                                 let mut d = wy - ground_y_col[x];
+                                let cave_d = sample_cave_sdf(origin[0] + (x as f32) * v_scale, wy, wz, ground_y_col[x]);
+                                if cave_d < 0.0 {
+                                    d = d.max(-cave_d);
+                                }
+                                let crev_d = sample_crevasse_sdf(origin[0] + (x as f32) * v_scale, wy, wz, ground_y_col[x]);
+                                if crev_d < 0.0 {
+                                    d = d.max(-crev_d);
+                                }
                                 if !slabs_ref.is_empty() {
                                     let wx = origin[0] + (x as f32) * v_scale;
                                     for (slab, &neighbors) in slabs_ref.iter().zip(neighbors_ref.iter()) {
@@ -1380,6 +1950,14 @@ impl VoxelTerrain {
                             let sample_local_sdf = |p: [f32; 3]| -> f32 {
                                 let gy = procedural_base_height(p[0], p[2]);
                                 let mut val = p[1] - gy;
+                                let cave_d = sample_cave_sdf(p[0], p[1], p[2], gy);
+                                if cave_d < 0.0 {
+                                    val = val.max(-cave_d);
+                                }
+                                let crev_d = sample_crevasse_sdf(p[0], p[1], p[2], gy);
+                                if crev_d < 0.0 {
+                                    val = val.max(-crev_d);
+                                }
                                 for (slab, &neighbors) in slabs_ref.iter().zip(neighbors_ref.iter()) {
                                     let h_bound = slab.half_size.max(slab.half_height) + 0.15;
                                     if (p[0] - slab.center[0]).abs() > h_bound || (p[1] - slab.center[1]).abs() > h_bound || (p[2] - slab.center[2]).abs() > h_bound {
@@ -1400,7 +1978,9 @@ impl VoxelTerrain {
                             let len = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
                             let mut normal = [nx / len, ny / len, nz / len];
 
-                            // Alignement direct des normales sur les faces orthogonales planes
+                            // Alignement composite des normales sur les faces et coins orthogonaux
+                            let mut slab_norm = [0.0f32; 3];
+                            let mut on_slab = false;
                             for (slab, &neighbors) in slabs_ref.iter().zip(neighbors_ref.iter()) {
                                 let hx = slab.half_size;
                                 let hy = slab.half_height;
@@ -1409,33 +1989,43 @@ impl VoxelTerrain {
                                 let cy = slab.center[1];
                                 let cz = slab.center[2];
                                 let sign = if slab.op == TerrainOpKind::Dig { -1.0 } else { 1.0 };
+                                let tol = 0.02f32;
 
-                                if (wx - (cx - hx)).abs() < 1e-3 && !neighbors.neg_x {
-                                    normal = [-sign, 0.0, 0.0];
-                                } else if (wx - (cx + hx)).abs() < 1e-3 && !neighbors.pos_x {
-                                    normal = [sign, 0.0, 0.0];
-                                } else if (wy - (cy - hy)).abs() < 1e-3 && !neighbors.neg_y {
-                                    normal = [0.0, -sign, 0.0];
-                                } else if (wy - (cy + hy)).abs() < 1e-3 && !neighbors.pos_y && slab.op == TerrainOpKind::Fill {
-                                    normal = [0.0, 1.0, 0.0];
-                                } else if (wz - (cz - hz)).abs() < 1e-3 && !neighbors.neg_z {
-                                    normal = [0.0, 0.0, -sign];
-                                } else if (wz - (cz + hz)).abs() < 1e-3 && !neighbors.pos_z {
-                                    normal = [0.0, 0.0, sign];
+                                if (wx - (cx - hx)).abs() < tol && !neighbors.neg_x {
+                                    slab_norm[0] -= sign;
+                                    on_slab = true;
+                                }
+                                if (wx - (cx + hx)).abs() < tol && !neighbors.pos_x {
+                                    slab_norm[0] += sign;
+                                    on_slab = true;
+                                }
+                                if (wy - (cy - hy)).abs() < tol && !neighbors.neg_y {
+                                    slab_norm[1] -= sign;
+                                    on_slab = true;
+                                }
+                                if (wy - (cy + hy)).abs() < tol && !neighbors.pos_y && slab.op == TerrainOpKind::Fill {
+                                    slab_norm[1] += 1.0;
+                                    on_slab = true;
+                                }
+                                if (wz - (cz - hz)).abs() < tol && !neighbors.neg_z {
+                                    slab_norm[2] -= sign;
+                                    on_slab = true;
+                                }
+                                if (wz - (cz + hz)).abs() < tol && !neighbors.pos_z {
+                                    slab_norm[2] += sign;
+                                    on_slab = true;
+                                }
+                            }
+                            if on_slab {
+                                let sl_len = (slab_norm[0] * slab_norm[0] + slab_norm[1] * slab_norm[1] + slab_norm[2] * slab_norm[2]).sqrt();
+                                if sl_len > 1e-4 {
+                                    normal = [slab_norm[0] / sl_len, slab_norm[1] / sl_len, slab_norm[2] / sl_len];
                                 }
                             }
 
                             let base_y = procedural_base_height(wx, wz);
-                            let depth = base_y - wy;
-                            let color = if depth <= 0.25 {
-                                [0.18, 0.68, 0.28]
-                            } else if depth <= 1.8 {
-                                [0.48, 0.32, 0.18]
-                            } else if depth <= 4.5 {
-                                [0.34, 0.31, 0.29]
-                            } else {
-                                [0.21, 0.22, 0.25]
-                            };
+                            let biome = sample_biome(wx, wz);
+                            let color = sample_biome_color([wx, wy, wz], base_y, biome);
 
                             v_slice[i] = GpuVertex {
                                 position: [wx, wy, wz],
@@ -1461,7 +2051,7 @@ impl VoxelTerrain {
 
 impl Default for VoxelTerrain {
     fn default() -> Self {
-        Self::new()
+        Self::new("1337")
     }
 }
 
@@ -1519,22 +2109,30 @@ fn vs_main(model: VertexInput) -> VertexOutput {
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    let norm = normalize(in.world_normal);
+    let dpx = dpdx(in.world_position);
+    let dpy = dpdy(in.world_position);
+    let cross_p = cross(dpx, dpy);
+    let cross_len_sq = dot(cross_p, cross_p);
+
+    let n_len_sq = dot(in.world_normal, in.world_normal);
+    let interp_norm = select(vec3<f32>(0.0, 1.0, 0.0), in.world_normal * inverseSqrt(n_len_sq), n_len_sq > 1e-6);
+
+    var norm = interp_norm;
+    if (cross_len_sq > 1e-8) {
+        var face_norm = cross_p * inverseSqrt(cross_len_sq);
+        if (dot(face_norm, interp_norm) < 0.0) {
+            face_norm = -face_norm;
+        }
+        norm = face_norm;
+    }
+
     let light = normalize(uniforms.light_dir.xyz);
-    let diff = max(abs(dot(norm, light)), 0.28);
+    let ndotl = max(dot(norm, light), 0.0);
+    let ambient = 0.32 + 0.14 * max(norm.y, 0.0);
+    let diff = clamp(ndotl * 0.72 + ambient, 0.22, 1.0);
     let lit_color = in.color * diff;
 
-    // Atténuation par brouillard réservée à la vue première personne
-    var fog_factor = 0.0;
-    if (uniforms.camera_pos.w > 0.5) {
-        let dist = length(in.world_position - uniforms.camera_pos.xyz);
-        let fog_start = 28.0;
-        let fog_end = 35.0;
-        fog_factor = clamp((dist - fog_start) / (fog_end - fog_start), 0.0, 0.82);
-    }
-    let fog_color = vec3<f32>(14.0 / 255.0, 20.0 / 255.0, 23.0 / 255.0);
-    let blended_color = mix(lit_color, fog_color, fog_factor);
-    return vec4<f32>(blended_color, 1.0);
+    return vec4<f32>(lit_color, 1.0);
 }
 "#;
 
@@ -1548,6 +2146,8 @@ pub struct GpuSceneRenderer {
     fallback_box: Option<(wgpu::Buffer, wgpu::Buffer, u32)>,
     object_uniforms: Vec<(wgpu::Buffer, wgpu::BindGroup)>,
     terrain_uniform: Option<(wgpu::Buffer, wgpu::BindGroup)>,
+    cloud_mesh: Option<(wgpu::Buffer, wgpu::Buffer, u32)>,
+    last_cloud_cam_pos: [f32; 3],
 }
 
 impl GpuSceneRenderer {
@@ -1647,6 +2247,8 @@ impl GpuSceneRenderer {
             fallback_box: None,
             object_uniforms: Vec::new(),
             terrain_uniform: None,
+            cloud_mesh: None,
+            last_cloud_cam_pos: [f32::MAX, f32::MAX, f32::MAX],
         }
     }
 
@@ -1811,6 +2413,12 @@ impl GpuSceneRenderer {
         let is_iso = view_mode == ViewMode::Isometric;
         voxel_terrain.update_mesh(camera_coords, is_iso, device);
 
+        let cloud_delta = (camera_coords[0] - self.last_cloud_cam_pos[0]).abs().max((camera_coords[2] - self.last_cloud_cam_pos[2]).abs());
+        if self.cloud_mesh.is_none() || cloud_delta > 24.0 {
+            self.last_cloud_cam_pos = camera_coords;
+            self.cloud_mesh = Some(generate_scientific_cloud_mesh(device, camera_coords));
+        }
+
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("scene_3d_command_encoder"),
         });
@@ -1823,9 +2431,9 @@ impl GpuSceneRenderer {
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 14.0 / 255.0,
-                            g: 20.0 / 255.0,
-                            b: 23.0 / 255.0,
+                            r: 32.0 / 255.0,
+                            g: 58.0 / 255.0,
+                            b: 88.0 / 255.0,
                             a: 1.0,
                         }),
                         store: wgpu::StoreOp::Store,
@@ -1845,28 +2453,41 @@ impl GpuSceneRenderer {
 
             pass.set_pipeline(&self.pipeline);
 
-            if let (Some((t_ubuf, t_bg)), Some((t_vbuf, t_ibuf, t_count))) = (
+            let identity_model = [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ];
+            let cam_pos_w = if view_mode == ViewMode::FirstPerson { 1.0 } else { 0.0 };
+            let terrain_uniforms = GpuSceneUniforms {
+                view_proj,
+                model: identity_model,
+                light_dir,
+                camera_pos: [camera_coords[0], camera_coords[1], camera_coords[2], cam_pos_w],
+            };
+            if let Some((t_ubuf, _)) = self.terrain_uniform.as_ref() {
+                queue.write_buffer(t_ubuf, 0, bytemuck::bytes_of(&terrain_uniforms));
+            }
+
+            if let (Some((_t_ubuf, t_bg)), Some((t_vbuf, t_ibuf, t_count))) = (
                 self.terrain_uniform.as_ref(),
                 voxel_terrain.gpu_mesh.as_ref(),
             ) {
-                let identity_model = [
-                    [1.0, 0.0, 0.0, 0.0],
-                    [0.0, 1.0, 0.0, 0.0],
-                    [0.0, 0.0, 1.0, 0.0],
-                    [0.0, 0.0, 0.0, 1.0],
-                ];
-                let cam_pos_w = if view_mode == ViewMode::FirstPerson { 1.0 } else { 0.0 };
-                let terrain_uniforms = GpuSceneUniforms {
-                    view_proj,
-                    model: identity_model,
-                    light_dir,
-                    camera_pos: [camera_coords[0], camera_coords[1], camera_coords[2], cam_pos_w],
-                };
-                queue.write_buffer(t_ubuf, 0, bytemuck::bytes_of(&terrain_uniforms));
                 pass.set_bind_group(0, t_bg, &[]);
                 pass.set_vertex_buffer(0, t_vbuf.slice(..));
                 pass.set_index_buffer(t_ibuf.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..*t_count, 0, 0..1);
+            }
+
+            if let (Some((_t_ubuf, t_bg)), Some((c_vbuf, c_ibuf, c_count))) = (
+                self.terrain_uniform.as_ref(),
+                self.cloud_mesh.as_ref(),
+            ) {
+                pass.set_bind_group(0, t_bg, &[]);
+                pass.set_vertex_buffer(0, c_vbuf.slice(..));
+                pass.set_index_buffer(c_ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..*c_count, 0, 0..1);
             }
 
             for (idx, obj) in objects.iter().enumerate() {
@@ -2035,6 +2656,7 @@ pub struct MultiverseApp {
     pub peers: Arc<RwLock<HashMap<Uuid, PeerInfo>>>,
     pub local_id: Uuid,
     pub local_endpoint: String,
+    pub world_seed: String,
     pub username: String,
     pub open_profiles: HashSet<Uuid>,
     pub prompt_input: String,
@@ -2118,6 +2740,7 @@ pub struct MultiverseApp {
     pub spiritual_inventory: HashMap<RareEssenceKind, u32>,
     pub action_vault: SpatialActionVault,
     pub peer_vaults: HashMap<Uuid, SpatialActionVault>,
+    pub solar_charge: f32,
 }
 
 impl MultiverseApp {
@@ -2176,11 +2799,17 @@ impl MultiverseApp {
             Ok(content) if !content.trim().is_empty() => content.trim().to_string(),
             _ => String::new(),
         };
+        let world_seed = match std::fs::read_to_string(WORLD_SEED_FILE) {
+            Ok(content) if !content.trim().is_empty() => content.trim().to_string(),
+            _ => "1337".to_string(),
+        };
+        set_world_seed(&world_seed);
 
         let mut app = Self {
             peers,
             local_id,
             local_endpoint,
+            world_seed: world_seed.clone(),
             username,
             open_profiles: HashSet::new(),
             prompt_input: String::new(),
@@ -2264,7 +2893,7 @@ impl MultiverseApp {
             target_camera_pitch: 0.6154,
             camera_velocity: [0.0; 3],
             gpu_scene_renderer: None,
-            voxel_terrain: VoxelTerrain::new(),
+            voxel_terrain: VoxelTerrain::new(&world_seed),
             last_synced_chunk: None,
             has_user_moved: false,
             terrain_slab_level: 3,
@@ -2272,12 +2901,42 @@ impl MultiverseApp {
             spiritual_inventory: Self::load_spiritual_inventory(),
             action_vault: SpatialActionVault::new(8.0, 70),
             peer_vaults: HashMap::new(),
+            solar_charge: 1.0,
         };
         app.relocate_to_activity_hotspot();
         if !app.username.trim().is_empty() {
             app.broadcast_username();
         }
         app
+    }
+
+    pub fn switch_world_seed(&mut self, new_seed: &str) {
+        let clean_seed = new_seed.trim();
+        if clean_seed.is_empty() {
+            return;
+        }
+        let _ = std::fs::write(WORLD_SEED_FILE, clean_seed);
+        self.world_seed = clean_seed.to_string();
+        set_world_seed(clean_seed);
+
+        self.voxel_terrain.switch_seed(clean_seed);
+        if let Some(ref mut renderer) = self.gpu_scene_renderer {
+            renderer.cloud_mesh = None;
+            renderer.last_cloud_cam_pos = [f32::MAX, f32::MAX, f32::MAX];
+        }
+        self.last_synced_chunk = None;
+        self.spiritual_orbs.clear();
+        self.relocate_to_activity_hotspot();
+        self.add_log_message(format!("Monde initialisé avec la graine (seed) « {clean_seed} »"));
+        self.llm_status = format!("Monde {clean_seed} chargé avec succès");
+
+        let center_chunk_x = (self.camera_coords[0] / TERRAIN_CHUNK_WORLD_SIZE).floor() as i32;
+        let center_chunk_z = (self.camera_coords[2] / TERRAIN_CHUNK_WORLD_SIZE).floor() as i32;
+        for dx in -2..=2 {
+            for dz in -2..=2 {
+                self.broadcast_chunk_request([center_chunk_x + dx, center_chunk_z + dz]);
+            }
+        }
     }
 
     pub fn stop_ai_action(&mut self) {
@@ -3184,6 +3843,11 @@ impl MultiverseApp {
                     obj.position[2] = (obj.position[2] / step).round() * step;
                 }
                 self.llm_status = "Objets alignés sur la grille 3D".to_string();
+            }
+            "set_world_seed" => {
+                if let Some(seed_str) = cmd.get("seed").and_then(|v| v.as_str()) {
+                    self.switch_world_seed(seed_str);
+                }
             }
             "datamodel_form" => {
                 let title = cmd.get("title").and_then(|v| v.as_str()).unwrap_or("Formulaire").to_string();
@@ -4314,6 +4978,18 @@ impl eframe::App for MultiverseApp {
                             let badge_col = if is_valid { egui::Color32::from_rgb(63, 229, 108) } else { egui::Color32::from_rgb(255, 179, 0) };
                             ui.small(egui::RichText::new(format!("({words}/4)")).monospace().color(badge_col));
                         });
+                        ui.horizontal(|ui| {
+                            let seed_resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.world_seed)
+                                    .desired_width(120.0)
+                                    .hint_text("graine du monde"),
+                            );
+                            let enter_pressed = seed_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            let btn_resp = ui.small_button("↵").on_hover_text("Valider la graine et charger le monde (Entrée)");
+                            if enter_pressed || btn_resp.clicked() {
+                                self.switch_world_seed(&self.world_seed.clone());
+                            }
+                        });
                     });
 
                     ui.separator();
@@ -5017,6 +5693,8 @@ impl eframe::App for MultiverseApp {
                     self.has_user_moved = true;
                 }
 
+                let mut is_jetpack_firing = false;
+
                 // Déplacement caméra : physique de gravité, appui continu et vélocité amortie
                 if self.view_mode == ViewMode::FirstPerson {
                     let (sy, cy) = (self.camera_yaw.sin(), self.camera_yaw.cos());
@@ -5025,7 +5703,6 @@ impl eframe::App for MultiverseApp {
 
                     let mut input_dir = [0.0f32; 3];
                     let is_sprint = !wants_kb && ctx.input(|i| i.modifiers.shift);
-                    let top_speed = if is_sprint { 11.0 } else { 5.2 };
                     let player_feet = self.camera_coords[1] - 1.75;
                     let mut do_jump = false;
 
@@ -5053,6 +5730,20 @@ impl eframe::App for MultiverseApp {
                         });
                     }
 
+                    let current_ground = self.sample_environment_height(self.camera_coords[0], self.camera_coords[2], self.camera_coords[1]);
+                    let is_on_ground = self.camera_coords[1] <= current_ground + 1.75 + 0.08;
+
+                    let is_jetpack_active = !is_on_ground && do_jump && self.solar_charge > 0.01;
+                    is_jetpack_firing = is_jetpack_active;
+
+                    let top_speed = if is_jetpack_active {
+                        if is_sprint { 13.5 } else { 8.5 }
+                    } else if is_sprint {
+                        11.0
+                    } else {
+                        5.2
+                    };
+
                     let len_sq = input_dir[0] * input_dir[0] + input_dir[2] * input_dir[2];
                     let target_vel = if len_sq > 1e-4 {
                         let inv_len = top_speed / len_sq.sqrt();
@@ -5061,54 +5752,89 @@ impl eframe::App for MultiverseApp {
                         [0.0; 3]
                     };
 
-                    let accel_rate = if len_sq > 1e-4 { 15.0f32 } else { 9.0f32 };
+                    let accel_rate = if is_on_ground {
+                        if len_sq > 1e-4 { 16.0f32 } else { 12.0f32 }
+                    } else {
+                        if len_sq > 1e-4 { 13.0f32 } else { 2.2f32 }
+                    };
                     let move_blend = 1.0 - (-accel_rate * dt).exp();
                     for k in [0, 2] {
                         self.camera_velocity[k] += (target_vel[k] - self.camera_velocity[k]) * move_blend;
                     }
 
-                    // Déplacement horizontal avec glissement contre les parois verticales (> 0.65m)
+                    // Déplacement horizontal avec enjambement souple des corniches et plateformes
                     let next_x = self.camera_coords[0] + self.camera_velocity[0] * dt;
                     let next_z = self.camera_coords[2] + self.camera_velocity[2] * dt;
-                    let step_limit = 0.65f32;
+                    let mantle_reach = if is_jetpack_active {
+                        1.90f32
+                    } else if !is_on_ground {
+                        1.35f32
+                    } else {
+                        0.75f32
+                    };
 
                     let next_ground = self.sample_environment_height(next_x, next_z, self.camera_coords[1]);
-                    let effective_ground = if next_ground <= player_feet + step_limit {
+                    let effective_ground = if next_ground <= player_feet + mantle_reach {
                         self.camera_coords[0] = next_x;
                         self.camera_coords[2] = next_z;
+                        if next_ground > player_feet && !is_on_ground {
+                            self.camera_coords[1] = self.camera_coords[1].max(next_ground + 1.75);
+                        }
                         next_ground
                     } else {
                         let ground_x = self.sample_environment_height(next_x, self.camera_coords[2], self.camera_coords[1]);
-                        if ground_x <= player_feet + step_limit {
+                        let can_move_x = ground_x <= player_feet + mantle_reach;
+                        if can_move_x {
                             self.camera_coords[0] = next_x;
+                            if ground_x > player_feet && !is_on_ground {
+                                self.camera_coords[1] = self.camera_coords[1].max(ground_x + 1.75);
+                            }
                         } else {
                             self.camera_velocity[0] = 0.0;
                         }
+
                         let ground_z = self.sample_environment_height(self.camera_coords[0], next_z, self.camera_coords[1]);
-                        if ground_z <= player_feet + step_limit {
+                        let can_move_z = ground_z <= player_feet + mantle_reach;
+                        if can_move_z {
                             self.camera_coords[2] = next_z;
+                            if ground_z > player_feet && !is_on_ground {
+                                self.camera_coords[1] = self.camera_coords[1].max(ground_z + 1.75);
+                            }
                         } else {
                             self.camera_velocity[2] = 0.0;
                         }
+
                         self.sample_environment_height(self.camera_coords[0], self.camera_coords[2], self.camera_coords[1])
                     };
 
                     let min_cam_y = effective_ground + 1.75;
-                    let is_on_ground = self.camera_coords[1] <= min_cam_y + 0.08;
 
-                    // Simulation de la pesanteur (gravité terrestre de 14.0 m/s²)
+                    // Simulation de pesanteur et propulsion jetpack solaire
                     const GRAVITY: f32 = 14.0;
                     if is_on_ground {
-                        if do_jump {
-                            self.camera_velocity[1] = 6.5;
+                        if do_jump && self.solar_charge > 0.01 {
+                            self.solar_charge = (self.solar_charge - 0.04).max(0.0);
+                            self.camera_velocity[1] = 6.8;
                         } else {
                             self.camera_velocity[1] = 0.0;
                             self.camera_coords[1] = min_cam_y;
                         }
+                    } else if is_jetpack_active {
+                        let thrust = 23.0f32;
+                        self.camera_velocity[1] = (self.camera_velocity[1] + thrust * dt).min(8.2);
+                        self.solar_charge = (self.solar_charge - dt / 5.2).max(0.0);
                     } else {
                         self.camera_velocity[1] -= GRAVITY * dt;
                         self.camera_velocity[1] = self.camera_velocity[1].max(-24.0);
                     }
+
+                    let sunlight = sample_cloud_overhead_transmittance(self.camera_coords[0], self.camera_coords[1], self.camera_coords[2]);
+
+                    if !is_jetpack_active {
+                        let recharge_rate = if is_on_ground { dt / 2.8 } else { dt / 6.0 };
+                        self.solar_charge = (self.solar_charge + recharge_rate * sunlight).min(1.0);
+                    }
+
                     self.camera_coords[1] += self.camera_velocity[1] * dt;
                     if self.camera_coords[1] < min_cam_y {
                         self.camera_coords[1] = min_cam_y;
@@ -5119,6 +5845,8 @@ impl eframe::App for MultiverseApp {
                     let ground_height = self.sample_environment_height(self.camera_coords[0], self.camera_coords[2], self.camera_coords[1]);
                     let blend = 1.0 - (-12.0f32 * dt).exp();
                     self.camera_coords[1] += (ground_height - self.camera_coords[1]) * blend;
+                    let sunlight = sample_cloud_overhead_transmittance(self.camera_coords[0], self.camera_coords[1], self.camera_coords[2]);
+                    self.solar_charge = (self.solar_charge + (dt / 2.0) * sunlight).min(1.0);
                 }
 
                 // Réévaluation continue du rafraîchissement pendant les déplacements et transitions cinématiques
@@ -5126,6 +5854,8 @@ impl eframe::App for MultiverseApp {
                     + self.camera_velocity[1] * self.camera_velocity[1]
                     + self.camera_velocity[2] * self.camera_velocity[2];
                 if is_key_active
+                    || is_jetpack_firing
+                    || self.solar_charge < 0.999
                     || vel_sq > 1e-4
                     || diff_yaw.abs() > 1e-4
                     || (self.target_camera_pitch - self.camera_pitch).abs() > 1e-4
@@ -5804,7 +6534,14 @@ impl eframe::App for MultiverseApp {
                                 2 => "dalle x2 (2/3)",
                                 _ => "cube (3/3)",
                             };
-                            ui.strong(egui::RichText::new(format!("Scène 3D — {mode_txt} [{slab_label}]")).small().color(egui::Color32::from_rgb(222, 227, 231)));
+                            let current_biome = sample_biome(self.camera_coords[0], self.camera_coords[2]);
+                            let biome_name = current_biome.display_name();
+                            let cloud_tier_suffix = if let Some(tier) = classify_cloud_tier(self.camera_coords[1]) {
+                                format!(" · {}", tier.display_name())
+                            } else {
+                                String::new()
+                            };
+                            ui.strong(egui::RichText::new(format!("Scène 3D — {mode_txt} [{slab_label}] · {biome_name}{cloud_tier_suffix}")).small().color(egui::Color32::from_rgb(222, 227, 231)));
                             ui.small(
                                 egui::RichText::new(format!(
                                     "Caméra: X {:.1} · Y {:.1} · Z {:.1} | Yaw: {:.1}°",
@@ -5863,6 +6600,78 @@ impl eframe::App for MultiverseApp {
                         }
                     });
                 });
+
+                // Jauge verticale de charge solaire du jetpack en bas à droite
+                let solar_rect = egui::Rect::from_min_size(
+                    egui::pos2(rect.max.x - 176.0, rect.max.y - 122.0),
+                    egui::vec2(26.0, 110.0),
+                );
+                painter.rect_filled(solar_rect, 6.0, egui::Color32::from_rgba_premultiplied(9, 15, 18, 235));
+                painter.rect_stroke(solar_rect, 6.0, egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(60, 74, 60)));
+
+                let sunlight = sample_cloud_overhead_transmittance(self.camera_coords[0], self.camera_coords[1], self.camera_coords[2]);
+                let icon_str = if sunlight < 0.05 {
+                    "🌑"
+                } else if sunlight < 0.60 {
+                    "⛅"
+                } else {
+                    "☀"
+                };
+                let icon_color = if is_jetpack_firing {
+                    egui::Color32::from_rgb(255, 245, 140)
+                } else if self.solar_charge < 0.20 {
+                    egui::Color32::from_rgb(255, 90, 60)
+                } else if sunlight < 0.20 {
+                    egui::Color32::from_rgb(180, 185, 190)
+                } else {
+                    egui::Color32::from_rgb(255, 195, 35)
+                };
+                painter.text(
+                    egui::pos2(solar_rect.center().x, solar_rect.min.y + 13.0),
+                    egui::Align2::CENTER_CENTER,
+                    icon_str,
+                    egui::FontId::proportional(11.0),
+                    icon_color,
+                );
+
+                let track_rect = egui::Rect::from_min_max(
+                    egui::pos2(solar_rect.min.x + 8.0, solar_rect.min.y + 25.0),
+                    egui::pos2(solar_rect.max.x - 8.0, solar_rect.max.y - 8.0),
+                );
+                painter.rect_filled(track_rect, 3.0, egui::Color32::from_rgb(20, 26, 30));
+                painter.rect_stroke(track_rect, 3.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(42, 54, 46)));
+
+                let fill_height = (track_rect.height() * self.solar_charge.clamp(0.0, 1.0)).round();
+                if fill_height > 1.0 {
+                    let fill_rect = egui::Rect::from_min_max(
+                        egui::pos2(track_rect.min.x + 1.0, track_rect.max.y - fill_height),
+                        egui::pos2(track_rect.max.x - 1.0, track_rect.max.y),
+                    );
+                    let bar_color = if is_jetpack_firing {
+                        egui::Color32::from_rgb(255, 235, 100)
+                    } else if self.solar_charge < 0.20 {
+                        egui::Color32::from_rgb(255, 85, 55)
+                    } else {
+                        egui::Color32::from_rgb(255, 185, 35)
+                    };
+                    painter.rect_filled(fill_rect, 2.0, bar_color);
+                }
+
+                let solar_resp = ui.allocate_rect(solar_rect, egui::Sense::hover());
+                solar_resp.on_hover_text(format!(
+                    "Énergie cinétique solaire : {:.0}%\nLumière solaire incidente : {:.0}%{}\nLe saut et la propulsion jetpack requièrent de la charge solaire (Espace)",
+                    self.solar_charge * 100.0,
+                    sunlight * 100.0,
+                    if sunlight < 0.05 {
+                        " (obscurité souterraine)"
+                    } else if sunlight < 0.40 {
+                        " (atténuation par nuages denses)"
+                    } else if sunlight < 0.85 {
+                        " (voile nuageux partiel)"
+                    } else {
+                        " (ensoleillement direct optimal)"
+                    }
+                ));
 
                 // Bulles d'actions et bouton IA en bas à droite
                 let buttons_origin = egui::pos2(rect.max.x - 140.0, rect.max.y - 56.0);
@@ -6771,10 +7580,15 @@ impl MultiverseApp {
         for obj in &mut self.placed_scene_objects {
             obj.ensure_collider();
             if let Some(obj_y) = obj.sample_top_height(world_x, world_z) {
-                // Permet de monter sur l'objet si franchissable (<= 0.75m) ou si le joueur atterrit dessus
-                if obj_y > ground && player_feet >= obj_y - 0.75 {
+                // Permet de monter sur l'objet si franchissable ou si le joueur atterrit dessus
+                if obj_y > ground && player_feet >= obj_y - 1.50 {
                     ground = obj_y;
                 }
+            }
+        }
+        if let Some(cumulus_top) = sample_cumulus_platform_height(world_x, world_z) {
+            if cumulus_top > ground && player_feet >= cumulus_top - 1.80 {
+                ground = cumulus_top;
             }
         }
         ground
