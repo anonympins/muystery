@@ -12,6 +12,8 @@ jobs:
   build-windows:
     name: Compilation de l'exécutable Windows
     runs-on: windows-latest
+    env:
+      CUDA_COMPUTE_CAP: "80"
 
     steps:
       - name: Récupération du dépôt
