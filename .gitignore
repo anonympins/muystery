@@ -4,3 +4,4 @@
 /target
 /terrain_chunks
 qwen2.5-coder-3b-instruct-q4_k_m.gguf
+peers_cache_8080.json
