@@ -1,0 +1,61 @@
+name: Compilation Windows
+
+on:
+  push:
+    branches: [ "main", "master" ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    name: Compilation de l'exécutable Windows
+    runs-on: windows-latest
+
+    steps:
+      - name: Récupération du dépôt
+        uses: actions/checkout@v4
+
+      - name: Installation de CUDA Toolkit
+        uses: Jimver/cuda-toolkit@v0.2.21
+        with:
+          cuda: '12.4.1'
+          method: 'network'
+
+      - name: Installation de la chaîne Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Mise en cache des dépendances Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Compilation en mode release
+        run: cargo build --release
+
+      - name: Préparation de l'archive de distribution
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist
+          Copy-Item target/release/muystery.exe -Destination dist/
+          if (Test-Path target/release/*.dll) {
+            Copy-Item target/release/*.dll -Destination dist/
+          }
+          Compress-Archive -Path dist/* -DestinationPath muystery-windows-x64.zip
+
+      - name: Archivage de l'exécutable Windows
+        uses: actions/upload-artifact@v4
+        with:
+          name: muystery-windows-x64
+          path: |
+            dist/muystery.exe
+            muystery-windows-x64.zip
+
+      - name: Publication de la release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/muystery.exe
+            muystery-windows-x64.zip
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
