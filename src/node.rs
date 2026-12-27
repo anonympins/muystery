@@ -1,6 +1,6 @@
 use crate::model::{
     DirectMessage, DisconnectRequest, HandshakeRequest, HandshakeResponse, MultiverseTrace, NetworkStats,
-    OutgoingMessageRequest, PeerInfo, PeerReputation, PingRequest,
+    OutgoingMessageRequest, PeerInfo, PeerReputation, PingRequest, MessagePriority,
 };
 use axum::{
     extract::State,
@@ -18,6 +18,7 @@ use std::{
     net::SocketAddr,
     pin::Pin,
     sync::Arc,
+    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 use tokio::sync::RwLock;
@@ -32,6 +33,43 @@ const MAX_DISCOVERY_DEPTH: u8 = 3;
 const MAX_ACTIVE_PEERS: usize = 200;
 const MIN_CONFIDENT_TRUST: f32 = 2.0;
 
+#[derive(Debug)]
+pub struct MessageRegulator {
+    last_reset: std::sync::Mutex<std::time::Instant>,
+    counts: [AtomicU64; 4],
+}
+
+impl MessageRegulator {
+    pub fn new() -> Self {
+        Self {
+            last_reset: std::sync::Mutex::new(std::time::Instant::now()),
+            counts: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
+        }
+    }
+
+    pub fn acquire_permit(&self, priority: MessagePriority) -> bool {
+        let max_per_second = match priority {
+            MessagePriority::Low => 6,
+            MessagePriority::Normal => 18,
+            MessagePriority::High => 45,
+            MessagePriority::Critical => 150,
+        };
+
+        if let Ok(mut last) = self.last_reset.try_lock() {
+            if last.elapsed() >= Duration::from_secs(1) {
+                *last = std::time::Instant::now();
+                for c in &self.counts {
+                    c.store(0, Ordering::Relaxed);
+                }
+            }
+        }
+
+        let idx = priority as usize;
+        let prev = self.counts[idx].fetch_add(1, Ordering::Relaxed);
+        prev < max_per_second
+    }
+}
+
 #[derive(Clone)]
 pub struct NodeState {
     pub id: Uuid,
@@ -41,6 +79,7 @@ pub struct NodeState {
     pub seen_messages: Arc<std::sync::Mutex<HashSet<Uuid>>>,
     pub http_client: reqwest::Client,
     pub received_messages: Arc<tokio::sync::RwLock<Vec<DirectMessage>>>,
+    pub regulator: Arc<MessageRegulator>,
 }
 
 pub struct NodeHandle {
@@ -135,6 +174,7 @@ impl P2pNode {
             in_flight: Arc::new(std::sync::Mutex::new(HashSet::new())),
             seen_messages: Arc::new(std::sync::Mutex::new(HashSet::new())),
             received_messages: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            regulator: Arc::new(MessageRegulator::new()),
             http_client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(3))
                 .connect_timeout(Duration::from_secs(2))
@@ -233,6 +273,10 @@ async fn handle_handshake(
 ) -> (StatusCode, Json<HandshakeResponse>) {
     let normalized_endpoint = payload.endpoint.trim_end_matches('/').to_string();
     let session_token = Uuid::new_v4().to_string();
+    let local_user = std::fs::read_to_string("local_username.txt")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let mut peers = state.peers.write().await;
 
     // Contrôle de saturation : protection contre l'explosion du nombre de pairs
@@ -269,6 +313,7 @@ async fn handle_handshake(
                     id: state.id,
                     accepted: false,
                     known_peers: redirect_endpoints,
+                    username: None,
                     auth_token: None,
                 }),
             );
@@ -284,6 +329,7 @@ async fn handle_handshake(
             last_seen: Utc::now(),
             interactions_count: 0,
         },
+        username: payload.username.clone(),
         outgoing_token: payload.auth_token.clone(),
         incoming_token: Some(session_token.clone()),
         multiverse: MultiverseTrace {
@@ -293,6 +339,9 @@ async fn handle_handshake(
     });
 
     entry.endpoint = normalized_endpoint;
+    if payload.username.is_some() {
+        entry.username = payload.username;
+    }
     if payload.auth_token.is_some() {
         entry.outgoing_token = payload.auth_token;
     }
@@ -305,6 +354,7 @@ async fn handle_handshake(
                 id: state.id,
                 accepted: false,
                 known_peers: vec![],
+                username: None,
                 auth_token: None,
             }),
         );
@@ -333,6 +383,7 @@ async fn handle_handshake(
             id: state.id,
             accepted: true,
             known_peers: known_endpoints,
+            username: local_user,
             auth_token: Some(session_token),
         }),
     )
@@ -394,6 +445,11 @@ async fn handle_message(
     State(state): State<NodeState>,
     Json(msg): Json<DirectMessage>,
 ) -> StatusCode {
+    if !state.regulator.acquire_permit(msg.priority) {
+        warn!(sender_id = %msg.sender_id, priority = ?msg.priority, "Message rejeté : régulation de trafic activée");
+        return StatusCode::TOO_MANY_REQUESTS;
+    }
+
     // Déduplication des messages pour prévenir les boucles de relayage
     {
         let mut seen = match state.seen_messages.lock() {
@@ -419,6 +475,11 @@ async fn handle_message(
             return StatusCode::UNAUTHORIZED;
         }
         peer.reputation.trust += TRUST_INCREMENT;
+        if msg.channel == "identity_sync" {
+            if let Some(uname) = msg.content.get("username").and_then(|v| v.as_str()) {
+                peer.username = Some(uname.to_string());
+            }
+        }
         state.received_messages.write().await.push(msg.clone());
         info!(
             sender_id = %msg.sender_id,
@@ -465,12 +526,24 @@ async fn handle_broadcast(
     State(state): State<NodeState>,
     Json(payload): Json<OutgoingMessageRequest>,
 ) -> (StatusCode, Json<serde_json::Value>) {
+    if !state.regulator.acquire_permit(payload.priority) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({ "error": "rate_limited", "priority": payload.priority })),
+        );
+    }
+
+    let fanout = match payload.priority {
+        MessagePriority::Low => 2,
+        MessagePriority::Normal => 3,
+        MessagePriority::High | MessagePriority::Critical => MAX_GOSSIP_FANOUT,
+    };
     let peers_snapshot: Vec<(Uuid, String, Option<String>)> = {
         let peers = state.peers.read().await;
         peers
             .iter()
             .filter(|(_, p)| p.reputation.suspicion < MAX_SUSPICION_THRESHOLD)
-            .take(MAX_GOSSIP_FANOUT)
+            .take(fanout)
             .map(|(id, p)| (*id, p.endpoint.clone(), p.outgoing_token.clone()))
             .collect()
     };
@@ -492,6 +565,7 @@ async fn handle_broadcast(
                 content: content.clone(),
                 timestamp: Utc::now(),
                 auth_token: token,
+                priority: payload.priority,
             };
             async move {
                 let url = format!("{}/message", endpoint);
@@ -807,12 +881,18 @@ fn connect_to_peer(
 
     let _guard = InFlightGuard { in_flight: state.in_flight.clone(), target: normalized_target.clone() };
 
+    let local_user = std::fs::read_to_string("local_username.txt")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let outgoing_secret = Uuid::new_v4().to_string();
     let handshake_url = format!("{}/handshake", normalized_target);
     let req = HandshakeRequest {
         id: state.id,
         endpoint: state.self_endpoint.clone(),
+        username: local_user,
         auth_token: Some(outgoing_secret.clone()),
+        priority: MessagePriority::Critical,
     };
 
     match state.http_client.post(&handshake_url).json(&req).send().await {
@@ -832,6 +912,7 @@ fn connect_to_peer(
                                     last_seen: Utc::now(),
                                     interactions_count: 0,
                                 },
+                                username: body.username,
                                 outgoing_token: body.auth_token,
                                 incoming_token: Some(outgoing_secret),
                                 multiverse: MultiverseTrace {
