@@ -76,6 +76,7 @@ pub struct TripoSrResult {
     pub mtl_path: String,
     pub model_name: Option<String>,
     pub data: Option<serde_json::Map<String, serde_json::Value>>,
+    pub collider: Option<CoarseMeshCollider>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,17 +131,72 @@ impl CoarseMeshCollider {
             }
         }
 
-        // Échantillonnage étendu à 256 triangles pour éviter les trous de collision
-        let target_triangles = 256;
-        let stride = (mesh.faces.len() / target_triangles).max(1);
-        let mut triangles = Vec::with_capacity(target_triangles + 8);
+        let mut triangles = Vec::with_capacity(mesh.faces.len());
+        for face in &mesh.faces {
+            let (i0, i1, i2) = (face[0], face[1], face[2]);
+            if i0 < mesh.vertices.len() && i1 < mesh.vertices.len() && i2 < mesh.vertices.len() {
+                triangles.push([mesh.vertices[i0], mesh.vertices[i1], mesh.vertices[i2]]);
+            }
+        }
 
-        for (idx, face) in mesh.faces.iter().enumerate() {
-            if idx % stride == 0 {
-                let (i0, i1, i2) = (face[0], face[1], face[2]);
-                if i0 < mesh.vertices.len() && i1 < mesh.vertices.len() && i2 < mesh.vertices.len() {
-                    triangles.push([mesh.vertices[i0], mesh.vertices[i1], mesh.vertices[i2]]);
-                }
+        Self { local_min, local_max, triangles }
+    }
+
+    pub fn from_triangle_mesh(mesh: &crate::tsr::TriangleMesh) -> Self {
+        if mesh.vertices.is_empty() {
+            return Self {
+                local_min: [0.0; 3],
+                local_max: [0.0; 3],
+                triangles: Vec::new(),
+            };
+        }
+
+        let mut min = [f32::INFINITY; 3];
+        let mut max = [f32::NEG_INFINITY; 3];
+        for v in &mesh.vertices {
+            for i in 0..3 {
+                if v.position[i] < min[i] { min[i] = v.position[i]; }
+                if v.position[i] > max[i] { max[i] = v.position[i]; }
+            }
+        }
+        let center = [
+            (min[0] + max[0]) * 0.5,
+            (min[1] + max[1]) * 0.5,
+            (min[2] + max[2]) * 0.5,
+        ];
+        let extent = (max[0] - min[0]).max(max[1] - min[1]).max(max[2] - min[2]).max(1e-5);
+        let scale = 1.8 / extent;
+
+        let normalized_vertices: Vec<[f32; 3]> = mesh
+            .vertices
+            .iter()
+            .map(|v| {
+                [
+                    (v.position[0] - center[0]) * scale,
+                    (v.position[1] - center[1]) * scale,
+                    (v.position[2] - center[2]) * scale,
+                ]
+            })
+            .collect();
+
+        let mut local_min = [f32::MAX; 3];
+        let mut local_max = [f32::MIN; 3];
+        for v in &normalized_vertices {
+            for k in 0..3 {
+                local_min[k] = local_min[k].min(v[k]);
+                local_max[k] = local_max[k].max(v[k]);
+            }
+        }
+
+        let mut triangles = Vec::with_capacity(mesh.faces.len());
+        for face in &mesh.faces {
+            let (i0, i1, i2) = (face[0] as usize, face[1] as usize, face[2] as usize);
+            if i0 < normalized_vertices.len() && i1 < normalized_vertices.len() && i2 < normalized_vertices.len() {
+                triangles.push([
+                    normalized_vertices[i0],
+                    normalized_vertices[i1],
+                    normalized_vertices[i2],
+                ]);
             }
         }
 
@@ -178,6 +234,16 @@ impl ScenePlacedObject {
         let mut max_local_y: Option<f32> = None;
         for tri in &collider.triangles {
             let [a, b, c] = *tri;
+            let min_x = a[0].min(b[0]).min(c[0]) - 0.02;
+            let max_x = a[0].max(b[0]).max(c[0]) + 0.02;
+            if lx < min_x || lx > max_x {
+                continue;
+            }
+            let min_z = a[2].min(b[2]).min(c[2]) - 0.02;
+            let max_z = a[2].max(b[2]).max(c[2]) + 0.02;
+            if lz < min_z || lz > max_z {
+                continue;
+            }
             let det = (b[2] - c[2]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[2] - c[2]);
             if det.abs() > 1e-6 {
                 let w_a = ((b[2] - c[2]) * (lx - c[0]) + (c[0] - b[0]) * (lz - c[2])) / det;
@@ -1628,7 +1694,7 @@ impl MultiverseApp {
                 if !obj_p.is_empty() {
                     let label = inst.data.get("label").and_then(|v| v.as_str()).unwrap_or("Objet 3D").to_string();
                     let offset_x = (placed_scene_objects.len() as f32) * 2.0;
-                    placed_scene_objects.push(ScenePlacedObject {
+                    let mut placed_obj = ScenePlacedObject {
                         id: inst.instance_id.to_string(),
                         label,
                         position: [offset_x, 0.0, 0.0],
@@ -1637,7 +1703,9 @@ impl MultiverseApp {
                         obj_path: Some(obj_p),
                         mtl_path: Some(mtl_p),
                         collider: None,
-                    });
+                    };
+                    placed_obj.ensure_collider();
+                    placed_scene_objects.push(placed_obj);
                 }
             }
         }
@@ -2308,15 +2376,16 @@ impl MultiverseApp {
                 iso_value,
                 Some(&server_url),
             ) {
-                Ok(msg) => {
+                Ok(out) => {
                     let _ = sender.send(Ok(TripoSrResult {
-                        message: msg,
+                        message: out.message,
                         object_id: object_id_clone,
                         label: label_clone,
                         obj_path: target_obj_path,
                         mtl_path,
                         model_name,
                         data,
+                        collider: out.collider,
                     }));
                 }
                 Err(err) => {
@@ -3520,7 +3589,7 @@ impl eframe::App for MultiverseApp {
                         scale: [1.0, 1.0, 1.0],
                         obj_path: Some(result.obj_path.clone()),
                         mtl_path: Some(result.mtl_path.clone()),
-                        collider: None,
+                        collider: result.collider,
                     };
                     new_obj.ensure_collider();
                     self.placed_scene_objects.push(new_obj);
@@ -5432,7 +5501,7 @@ impl eframe::App for MultiverseApp {
                         if !obj_p.is_empty() {
                             let label = inst.data.get("label").and_then(|v| v.as_str()).unwrap_or("Objet 3D").to_string();
                             let offset_x = (self.placed_scene_objects.len() as f32) * 2.0;
-                            self.placed_scene_objects.push(ScenePlacedObject {
+                            let mut placed_obj = ScenePlacedObject {
                                 id: inst.instance_id.to_string(),
                                 label,
                                 position: [offset_x, 0.0, 0.0],
@@ -5440,8 +5509,10 @@ impl eframe::App for MultiverseApp {
                                 scale: [1.0, 1.0, 1.0],
                                 obj_path: Some(obj_p),
                                 mtl_path: Some(mtl_p),
-                            collider: None,
-                            });
+                                collider: None,
+                            };
+                            placed_obj.ensure_collider();
+                            self.placed_scene_objects.push(placed_obj);
                         }
                     }
                     let timestamp = chrono::Local::now().format("%H:%M:%S").to_string();

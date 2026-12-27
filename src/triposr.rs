@@ -1,4 +1,5 @@
 use crate::tsr::TSREngine;
+use crate::ui::CoarseMeshCollider;
 use std::path::Path;
 use std::process::Command;
 use tracing::{debug, error, info, warn};
@@ -128,6 +129,11 @@ fn call_triposr_http_server(
     }
 }
 
+pub struct TripoSrTransformationResult {
+    pub message: String,
+    pub collider: Option<CoarseMeshCollider>,
+}
+
 /// Point d'entrée pour la transformation 3D consommé par MultiverseApp dans `src/ui.rs`
 pub fn run_triposr_transformation(
     engine: &TSREngine,
@@ -136,7 +142,7 @@ pub fn run_triposr_transformation(
     views_or_resolution: Option<usize>,
     iso_value: Option<f32>,
     _server_url: Option<&str>,
-) -> Result<String, String> {
+) -> Result<TripoSrTransformationResult, String> {
     info!(
         image_path = %image_path,
         output_path = %output_path,
@@ -168,6 +174,7 @@ pub fn run_triposr_transformation(
         }
 
         let mesh = engine.generate_mesh(image_path, views_or_resolution, iso_value)?;
+        let collider = Some(CoarseMeshCollider::from_triangle_mesh(&mesh));
         if extension.as_deref() == Some("ply") {
             mesh.export_ply(out_path)
                 .map_err(|e| format!("Erreur lors de l'export PLY : {e}"))?;
@@ -183,7 +190,10 @@ pub fn run_triposr_transformation(
             mesh.faces.len()
         );
         info!(%summary);
-        return Ok(summary);
+        return Ok(TripoSrTransformationResult {
+            message: summary,
+            collider,
+        });
     }
 
     let is_directory = out_path.extension().is_none();
@@ -227,5 +237,8 @@ pub fn run_triposr_transformation(
         images.len()
     );
     info!(%summary);
-    Ok(summary)
+    Ok(TripoSrTransformationResult {
+        message: summary,
+        collider: None,
+    })
 }
