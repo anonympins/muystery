@@ -18,6 +18,15 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
+const USERNAME_FILE: &str = "local_username.txt";
+
+pub fn count_words_in_username(username: &str) -> usize {
+    username
+        .split(|c: char| c.is_whitespace() || c == '-' || c == '_')
+        .filter(|w| !w.is_empty())
+        .count()
+}
+
 #[derive(Clone, Debug)]
 pub struct Dragged3DAsset {
     pub label: String,
@@ -197,7 +206,7 @@ pub enum RailDrawerTab {
 }
 
 pub type TerrainGridShape = ConstShape3u32<80, 80, 80>;
-pub const TERRAIN_VOXEL_SCALE: f32 = 0.28;
+pub const TERRAIN_VOXEL_SCALE: f32 = 0.90;
 pub const TERRAIN_Y_MIN: f32 = -8.0;
 
 /// Relief géologique procédural continu
@@ -923,8 +932,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     var fog_factor = 0.0;
     if (uniforms.camera_pos.w > 0.5) {
         let dist = length(in.world_position - uniforms.camera_pos.xyz);
-        let fog_start = 52.0;
-        let fog_end = 75.0;
+        let fog_start = 28.0;
+        let fog_end = 35.0;
         fog_factor = clamp((dist - fog_start) / (fog_end - fog_start), 0.0, 0.82);
     }
     let fog_color = vec3<f32>(14.0 / 255.0, 20.0 / 255.0, 23.0 / 255.0);
@@ -1427,6 +1436,7 @@ pub struct MultiverseApp {
     pub peers: Arc<RwLock<HashMap<Uuid, PeerInfo>>>,
     pub local_id: Uuid,
     pub local_endpoint: String,
+    pub username: String,
     pub open_profiles: HashSet<Uuid>,
     pub prompt_input: String,
     pub responses_history: Vec<(String, String)>,
@@ -1556,10 +1566,16 @@ impl MultiverseApp {
             })
             .unwrap_or_default();
         let show_ai_modal = deepseek_api_key.trim().is_empty();
+        let username = match std::fs::read_to_string(USERNAME_FILE) {
+            Ok(content) if !content.trim().is_empty() => content.trim().to_string(),
+            _ => String::new(),
+        };
+
         let mut app = Self {
             peers,
             local_id,
             local_endpoint,
+            username,
             open_profiles: HashSet::new(),
             prompt_input: String::new(),
             responses_history: Vec::new(),
@@ -1647,7 +1663,56 @@ impl MultiverseApp {
             has_user_moved: false,
         };
         app.relocate_to_activity_hotspot();
+        if !app.username.trim().is_empty() {
+            app.broadcast_username();
+        }
         app
+    }
+
+    pub fn broadcast_username(&self) {
+        let clean_name = self.username.trim();
+        if clean_name.is_empty() {
+            return;
+        }
+        let payload = serde_json::json!({
+            "username": clean_name,
+            "is_reply": false,
+        });
+        let url = format!("{}/broadcast", self.local_endpoint.trim_end_matches('/'));
+        let broadcast_body = serde_json::json!({
+            "channel": "identity_sync",
+            "content": payload,
+            "priority": "high",
+        });
+        let client = self.http_client.clone();
+        tokio::spawn(async move {
+            let _ = client.post(&url).json(&broadcast_body).send().await;
+        });
+    }
+
+    pub fn send_username_reply(&self, target_peer_id: Uuid) {
+        let clean_name = self.username.trim();
+        if clean_name.is_empty() {
+            return;
+        }
+        if let Some(peer) = self.cached_peers.iter().find(|p| p.id == target_peer_id) {
+            let url = format!("{}/message", peer.endpoint.trim_end_matches('/'));
+            let payload = serde_json::json!({
+                "id": Uuid::new_v4(),
+                "sender_id": self.local_id,
+                "channel": "identity_sync",
+                "content": serde_json::json!({
+                    "username": clean_name,
+                    "is_reply": true,
+                }),
+                "timestamp": chrono::Utc::now(),
+                "priority": "high",
+            });
+            let client = self.http_client.clone();
+            tokio::spawn(async move {
+                let _ = client.post(&url).json(&payload).send().await;
+            });
+        }
     }
 
     fn load_models_registry() -> HashMap<String, DynamicModelDef> {
@@ -1785,10 +1850,12 @@ impl MultiverseApp {
             deleted_model_name: Some(model_name.to_string()),
             deleted_instance_id: None,
         };
+        let priority = "critical";
         let url = format!("{}/broadcast", self.local_endpoint.trim_end_matches('/'));
         let broadcast_body = serde_json::json!({
             "channel": "model_sync",
             "content": serde_json::to_value(sync_payload).unwrap_or(serde_json::Value::Null),
+            "priority": priority,
         });
         let client = self.http_client.clone();
         tokio::spawn(async move {
@@ -1918,6 +1985,7 @@ impl MultiverseApp {
         };
 
         let context_payload = serde_json::json!({
+            "local_username": self.username,
             "peers": self.cached_peers,
             "available_models": models_summary,
             "last_generated_image": last_image,
@@ -2003,6 +2071,7 @@ impl MultiverseApp {
         self.llm_status = format!("Commande réseau exécutée : {}", action_json);
         let client = self.http_client.clone();
         let self_ep = self.local_endpoint.clone();
+        let priority = action_json.get("priority").and_then(|v| v.as_str()).unwrap_or("normal").to_string();
         let action_clone = action_json.clone();
         tokio::spawn(async move {
             if let Some(endpoint) = action_clone.get("target_endpoint").and_then(|v| v.as_str()) {
@@ -2013,6 +2082,7 @@ impl MultiverseApp {
                     "channel": action_clone.get("channel").and_then(|v| v.as_str()).unwrap_or("general"),
                     "content": action_clone.get("content").unwrap_or(&serde_json::Value::Null),
                     "timestamp": chrono::Utc::now(),
+                    "priority": priority,
                 });
                 let _ = client.post(&url).json(&payload).send().await;
             } else if action_clone.get("action").and_then(|v| v.as_str()) == Some("broadcast") {
@@ -2020,6 +2090,7 @@ impl MultiverseApp {
                 let payload = serde_json::json!({
                     "channel": action_clone.get("channel").and_then(|v| v.as_str()).unwrap_or("general"),
                     "content": action_clone.get("content").unwrap_or(&serde_json::Value::Null),
+                    "priority": priority,
                 });
                 let _ = client.post(&url).json(&payload).send().await;
             }
@@ -2747,6 +2818,7 @@ impl MultiverseApp {
         let payload = serde_json::json!({
             "channel": "terrain_sync",
             "content": serde_json::to_value(TerrainSyncMessage::Delta(slab)).unwrap_or(serde_json::Value::Null),
+            "priority": "low",
         });
         let url = format!("{}/broadcast", self.local_endpoint.trim_end_matches('/'));
         let client = self.http_client.clone();
@@ -2759,6 +2831,7 @@ impl MultiverseApp {
         let payload = serde_json::json!({
             "channel": "terrain_sync",
             "content": serde_json::to_value(TerrainSyncMessage::RequestChunk { chunk_coord }).unwrap_or(serde_json::Value::Null),
+            "priority": "low",
         });
         let url = format!("{}/broadcast", self.local_endpoint.trim_end_matches('/'));
         let client = self.http_client.clone();
@@ -2776,6 +2849,7 @@ impl MultiverseApp {
                 "channel": "terrain_sync",
                 "content": serde_json::to_value(TerrainSyncMessage::ChunkResponse { chunk_coord, slabs }).unwrap_or(serde_json::Value::Null),
                 "timestamp": chrono::Utc::now(),
+                "priority": "normal",
             });
             let client = self.http_client.clone();
             tokio::spawn(async move {
@@ -2879,6 +2953,7 @@ impl MultiverseApp {
         let broadcast_body = serde_json::json!({
             "channel": "model_sync",
             "content": serde_json::to_value(sync_payload).unwrap_or(serde_json::Value::Null),
+            "priority": "high",
         });
         let client = self.http_client.clone();
         tokio::spawn(async move {
@@ -3262,6 +3337,24 @@ impl eframe::App for MultiverseApp {
                             }
                         }
                     }
+                } else if msg.channel == "identity_sync" {
+                    if let Some(uname) = msg.content.get("username").and_then(|v| v.as_str()) {
+                        let sender_id = msg.sender_id;
+                        let uname_str = uname.to_string();
+                        if let Ok(mut guard) = self.peers.try_write() {
+                            if let Some(p) = guard.get_mut(&sender_id) {
+                                p.username = Some(uname_str.clone());
+                            }
+                        }
+                        if let Some(p) = self.cached_peers.iter_mut().find(|p| p.id == sender_id) {
+                            p.username = Some(uname_str.clone());
+                        }
+                        let is_reply = msg.content.get("is_reply").and_then(|v| v.as_bool()).unwrap_or(false);
+                        if !is_reply && !self.username.trim().is_empty() {
+                            self.send_username_reply(sender_id);
+                        }
+                        self.add_log_message(format!("Identité P2P ({sender_short}) : pseudonyme « {uname_str} »"));
+                    }
                 } else {
                     let preview = if let Some(txt) = msg.content.as_str() {
                         txt.to_string()
@@ -3482,6 +3575,22 @@ impl eframe::App for MultiverseApp {
                                 egui::RichText::new(format!("{} pairs actifs", self.cached_peers.len()))
                                     .color(egui::Color32::from_rgb(187, 203, 184)),
                             );
+                        });
+                        ui.horizontal(|ui| {
+                            let words = count_words_in_username(&self.username);
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.username)
+                                    .desired_width(120.0)
+                                    .hint_text("nom d'utilisateur"),
+                            );
+                            if resp.changed() {
+                                let trimmed = self.username.trim().to_string();
+                                let _ = std::fs::write(USERNAME_FILE, &trimmed);
+                                self.broadcast_username();
+                            }
+                            let is_valid = words == 4;
+                            let badge_col = if is_valid { egui::Color32::from_rgb(63, 229, 108) } else { egui::Color32::from_rgb(255, 179, 0) };
+                            ui.small(egui::RichText::new(format!("({words}/4)")).monospace().color(badge_col));
                         });
                     });
 
@@ -3787,10 +3896,23 @@ impl eframe::App for MultiverseApp {
                             }
                         }
                         RailDrawerTab::Peers => {
-                            ui.label(format!("Nœud local : {}", self.local_endpoint));
+                            let display_name = if self.username.trim().is_empty() {
+                                &self.local_endpoint
+                            } else {
+                                &self.username
+                            };
+                            ui.label(format!("Nœud local : {display_name}"));
                             for p in &self.cached_peers {
                                 ui.group(|ui| {
-                                    ui.strong(&p.endpoint);
+                                    let peer_name = p
+                                        .username
+                                        .as_deref()
+                                        .filter(|u| !u.trim().is_empty())
+                                        .unwrap_or(&p.endpoint);
+                                    ui.strong(peer_name);
+                                    if p.username.is_some() {
+                                        ui.small(&p.endpoint);
+                                    }
                                     ui.small(format!("Confiance : {:.2}", p.reputation.trust));
                                 });
                             }
