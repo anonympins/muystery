@@ -24,7 +24,7 @@ jobs:
 
       - name: Mise en cache de CUDA Toolkit
         id: cuda-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.6
           key: cuda-12.6.2-windows
@@ -35,6 +35,13 @@ jobs:
         with:
           cuda: '12.6.2'
           method: 'network'
+
+      - name: Sauvegarde immédiate du cache de CUDA Toolkit
+        if: steps.cuda-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.6
+          key: cuda-12.6.2-windows
 
       - name: Configuration de l'environnement CUDA
         if: steps.cuda-cache.outputs.cache-hit == 'true'
