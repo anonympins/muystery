@@ -112,6 +112,19 @@ jobs:
           foreach ($pattern in $cudaDlls) {
             Get-ChildItem -Path "$cudaPath\bin" -Filter $pattern -File -ErrorAction SilentlyContinue | Copy-Item -Destination dist/ -Force
           }
+          $nvcudaPaths = @(
+            "$env:SystemRoot\System32\nvcuda.dll",
+            "$cudaPath\bin\nvcuda.dll"
+          )
+          $nvcudaDll = foreach ($p in $nvcudaPaths) {
+            if (Test-Path $p) { Get-Item $p; break }
+          }
+          if (-not $nvcudaDll) {
+            $nvcudaDll = Get-ChildItem -Path "$cudaPath", "C:\Program Files\NVIDIA Corporation" -Filter "nvcuda.dll" -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          }
+          if ($nvcudaDll) {
+            Copy-Item -Path $nvcudaDll.FullName -Destination dist/ -Force
+          }
           $vcDlls = @()
           if ($env:VCToolsRedistDir) {
             $redistBase = $env:VCToolsRedistDir.TrimEnd('\', '/')
