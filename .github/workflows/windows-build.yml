@@ -6,7 +6,12 @@ on:
     tags: [ "v*" ]
   pull_request:
     branches: [ "main", "master" ]
+  release:
+    types: [published]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build-windows:
@@ -27,7 +32,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.6
-          key: cuda-12.6.2-windows
+          key: cuda-12.6.2-cudnn-9.5-windows
 
       - name: Installation de CUDA Toolkit
         if: steps.cuda-cache.outputs.cache-hit != 'true'
@@ -36,21 +41,43 @@ jobs:
           cuda: '12.6.2'
           method: 'network'
 
-      - name: Sauvegarde immédiate du cache de CUDA Toolkit
+      - name: Téléchargement et installation de cuDNN
+        if: steps.cuda-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $cudnnUrl = "https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/windows-x86_64/cudnn-windows-x86_64-9.5.1.17_cuda12-archive.zip"
+          $zipPath = "$env:TEMP\cudnn.zip"
+          $extractPath = "$env:TEMP\cudnn"
+          $cudaPath = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.6"
+
+          Write-Host "Téléchargement de cuDNN depuis NVIDIA..."
+          Invoke-WebRequest -Uri $cudnnUrl -OutFile $zipPath
+          Expand-Archive -Path $zipPath -DestinationPath $extractPath -Force
+
+          $archiveDir = Get-ChildItem -Path $extractPath -Directory | Select-Object -First 1
+          Write-Host "Déploiement des fichiers cuDNN dans $cudaPath..."
+          Copy-Item -Path "$($archiveDir.FullName)\bin\*" -Destination "$cudaPath\bin" -Recurse -Force
+          Copy-Item -Path "$($archiveDir.FullName)\include\*" -Destination "$cudaPath\include" -Recurse -Force
+          Copy-Item -Path "$($archiveDir.FullName)\lib\x64\*" -Destination "$cudaPath\lib\x64" -Recurse -Force
+
+          Remove-Item -Path $zipPath -Force
+          Remove-Item -Path $extractPath -Recurse -Force
+
+      - name: Sauvegarde immédiate du cache de CUDA et cuDNN
         if: steps.cuda-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.6
-          key: cuda-12.6.2-windows
+          key: cuda-12.6.2-cudnn-9.5-windows
 
-      - name: Configuration de l'environnement CUDA
-        if: steps.cuda-cache.outputs.cache-hit == 'true'
+      - name: Configuration de l'environnement CUDA et cuDNN
         shell: pwsh
         run: |
           $cudaPath = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.6"
           Add-Content -Path $env:GITHUB_PATH -Value "$cudaPath\bin" -Encoding utf8
           Add-Content -Path $env:GITHUB_ENV -Value "CUDA_PATH=$cudaPath" -Encoding utf8
           Add-Content -Path $env:GITHUB_ENV -Value "CUDA_PATH_V12_6=$cudaPath" -Encoding utf8
+          Add-Content -Path $env:GITHUB_ENV -Value "CUDNN_PATH=$cudaPath" -Encoding utf8
 
       - name: Installation de la chaîne Rust
         uses: dtolnay/rust-toolchain@stable
@@ -84,7 +111,7 @@ jobs:
           cache-targets: "true"
 
       - name: Compilation en mode release
-        run: cargo build --release --features cuda
+        run: cargo build --release --features "cuda,cudnn"
 
       - name: Statistiques de compilation sccache
         if: always() && steps.sccache.conclusion == 'success'
@@ -98,6 +125,10 @@ jobs:
           if (Test-Path target/release/*.dll) {
             Copy-Item target/release/*.dll -Destination dist/
           }
+          $cudaPath = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.6"
+          if (Test-Path "$cudaPath\bin\cudnn*.dll") {
+            Copy-Item "$cudaPath\bin\cudnn*.dll" -Destination dist/
+          }
           Compress-Archive -Path dist/* -DestinationPath muystery-windows-x64.zip
 
       - name: Archivage de l'exécutable Windows
@@ -109,7 +140,7 @@ jobs:
             muystery-windows-x64.zip
 
       - name: Publication de la release
-        if: startsWith(github.ref, 'refs/tags/')
+        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'release'
         uses: softprops/action-gh-release@v2
         with:
           files: |

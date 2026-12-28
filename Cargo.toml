@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [features]
+default = ["cuda", "cudnn"]
 cuda = ["candle-core/cuda", "candle-nn/cuda", "candle-transformers/cuda", "dep:cudarc"]
 cudnn = ["cuda", "candle-core/cudnn"]
 flash-attn = ["cuda", "candle-transformers/flash-attn"]
