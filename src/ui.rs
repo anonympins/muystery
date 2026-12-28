@@ -6940,16 +6940,23 @@ impl eframe::App for MultiverseApp {
                     // Sauvegarde locale sur disque en JSON
                     self.save_bundle_locally(bundle);
 
-                    // Écriture sur disque des fichiers 3D joints (.obj, .mtl)
+                    // Validation et écriture sécurisée sur disque des fichiers 3D joints (.obj, .mtl)
                     for asset in &bundle.assets {
-                        let path = std::path::Path::new(&asset.relative_path);
-                        if let Some(parent) = path.parent() {
+                        let safe_path = match crate::data_editor::validate_3d_asset(&asset.relative_path, &asset.content) {
+                            Ok(p) => p,
+                            Err(err) => {
+                                tracing::warn!(%err, path = %asset.relative_path, "Fichier 3D reçu rejeté pour des raisons de sécurité");
+                                continue;
+                            }
+                        };
+
+                        if let Some(parent) = safe_path.parent() {
                             if !parent.as_os_str().is_empty() {
                                 let _ = std::fs::create_dir_all(parent);
                             }
                         }
-                        if let Err(err) = std::fs::write(path, &asset.content) {
-                            tracing::warn!(%err, path = %asset.relative_path, "Impossible d'écrire le fichier 3D reçu");
+                        if let Err(err) = std::fs::write(&safe_path, &asset.content) {
+                            tracing::warn!(%err, path = %safe_path.display(), "Impossible d'écrire le fichier 3D reçu");
                         }
                     }
 

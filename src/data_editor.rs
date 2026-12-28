@@ -6,6 +6,150 @@ use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 const EDITOR_STATE_FILE: &str = "data_editor_state.json";
+pub const MAX_3D_ASSET_SIZE_BYTES: usize = 15 * 1024 * 1024; // 15 Mo
+
+/// Valide le chemin relatif d'un asset 3D pour prévenir les traversées de répertoire
+pub fn validate_3d_asset_path(raw_path: &str) -> Result<std::path::PathBuf, String> {
+    let path = std::path::Path::new(raw_path);
+
+    if path.is_absolute() {
+        return Err("Les chemins absolus sont interdits".to_string());
+    }
+
+    // Vérification de chaque composant du chemin
+    for component in path.components() {
+        match component {
+            std::path::Component::Prefix(_) | std::path::Component::RootDir => {
+                return Err("Les préfixes racines ou disques sont interdits".to_string());
+            }
+            std::path::Component::ParentDir => {
+                return Err("La traversée de répertoire (..) est strictement interdite".to_string());
+            }
+            std::path::Component::Normal(c) => {
+                let s = c.to_string_lossy();
+                if s.contains(':') || s.contains('\0') {
+                    return Err("Caractères interdits dans le chemin".to_string());
+                }
+            }
+            std::path::Component::CurDir => {}
+        }
+    }
+
+    // Liste blanche stricte des extensions
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .ok_or_else(|| "Extension de fichier manquante".to_string())?;
+
+    if ext != "obj" && ext != "mtl" {
+        return Err(format!("Extension '.{ext}' non autorisée : seuls .obj et .mtl sont permis"));
+    }
+
+    // Confinement dans le bac à sable objects/
+    let normalized = if path.starts_with("objects") {
+        path.to_path_buf()
+    } else {
+        std::path::Path::new("objects").join(path)
+    };
+
+    Ok(normalized)
+}
+
+/// Valide le contenu textuel d'un fichier Wavefront OBJ ou MTL
+pub fn validate_3d_file_content(path: &std::path::Path, content: &str) -> Result<(), String> {
+    if content.len() > MAX_3D_ASSET_SIZE_BYTES {
+        return Err(format!(
+            "Taille du fichier excessive : {} octets (maximum autorisé : {} octets)",
+            content.len(),
+            MAX_3D_ASSET_SIZE_BYTES
+        ));
+    }
+
+    if content.contains('\0') {
+        return Err("Octet nul détecté : contenu binaire rejeté".to_string());
+    }
+
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if ext == "obj" {
+        for (line_num, line) in content.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+
+            // Rejet immédiat des scripts avec shebang
+            if trimmed.starts_with("#!") {
+                return Err(format!("Script exécutable interdit à la ligne {}", line_num + 1));
+            }
+
+            let mut tokens = trimmed.split_whitespace();
+            let directive = tokens.next().unwrap_or("");
+
+            match directive {
+                "v" | "vn" | "vt" | "vp" | "f" | "l" | "g" | "o" | "s" | "mg" | "usemtl" => {}
+                "#" => {} // Commentaires Wavefront licites
+                "mtllib" => {
+                    // Validation de la référence au fichier MTL
+                    if let Some(mtl_ref) = tokens.next() {
+                        if mtl_ref.contains("..") || mtl_ref.contains('/') || mtl_ref.contains('\\') || mtl_ref.contains(':') {
+                            return Err(format!("Référence mtllib suspecte à la ligne {} : {mtl_ref}", line_num + 1));
+                        }
+                        if !mtl_ref.to_ascii_lowercase().ends_with(".mtl") {
+                            return Err(format!("Référence mtllib invalide (doit terminer par .mtl) : {mtl_ref}"));
+                        }
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "Directive OBJ non autorisée ou suspecte à la ligne {} : '{directive}'",
+                        line_num + 1
+                    ));
+                }
+            }
+        }
+    } else if ext == "mtl" {
+        for (line_num, line) in content.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let mut tokens = trimmed.split_whitespace();
+            let directive = tokens.next().unwrap_or("");
+
+            match directive {
+                "newmtl" | "Ka" | "Kd" | "Ks" | "Ke" | "Tf" | "illum" | "d" | "Ns" | "sharpness" | "Ni" | "Tr" => {}
+                "map_Kd" | "map_Ka" | "map_Ks" | "map_d" | "map_bump" | "bump" => {
+                    if let Some(tex_path) = tokens.next() {
+                        if tex_path.contains("..") || tex_path.contains(':') {
+                            return Err(format!("Traversée interdite dans la texture à la ligne {} : {tex_path}", line_num + 1));
+                        }
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "Directive MTL non reconnue à la ligne {} : '{directive}'",
+                        line_num + 1
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Valide de bout en bout un asset 3D reçu
+pub fn validate_3d_asset(raw_path: &str, content: &str) -> Result<std::path::PathBuf, String> {
+    let safe_path = validate_3d_asset_path(raw_path)?;
+    validate_3d_file_content(&safe_path, content)?;
+    Ok(safe_path)
+}
 
 fn default_viewer_zoom() -> f32 {
     1.0
