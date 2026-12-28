@@ -112,13 +112,24 @@ jobs:
           foreach ($pattern in $cudaDlls) {
             Get-ChildItem -Path "$cudaPath\bin" -Filter $pattern -File -ErrorAction SilentlyContinue | Copy-Item -Destination dist/ -Force
           }
+          $vcDlls = @()
           if ($env:VCToolsRedistDir) {
-            Get-ChildItem -Path "$env:VCToolsRedistDir\x64\Microsoft.VC*.CRT" -Filter "*.dll" -File -ErrorAction SilentlyContinue | Copy-Item -Destination dist/ -Force
-          } else {
-            Get-ChildItem -Path "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Redist\MSVC" -Recurse -Filter "*.dll" -File -ErrorAction SilentlyContinue |
-              Where-Object { $_.FullName -match '\\x64\\Microsoft\.VC\d+\.CRT\\' } |
-              Copy-Item -Destination dist/ -Force
+            $redistBase = $env:VCToolsRedistDir.TrimEnd('\', '/')
+            $vcDlls = Get-ChildItem -Path "$redistBase\x64\Microsoft.VC*.CRT\*.dll" -File -ErrorAction SilentlyContinue
           }
+          if (-not $vcDlls -or $vcDlls.Count -eq 0) {
+            $vcDlls = Get-ChildItem -Path "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT\*.dll" -File -ErrorAction SilentlyContinue
+          }
+          if (-not $vcDlls -or $vcDlls.Count -eq 0) {
+            $vcPatterns = @("msvcp140*.dll", "vcruntime140*.dll", "concrt140.dll")
+            $vcDlls = foreach ($pat in $vcPatterns) {
+              Get-ChildItem -Path "$env:SystemRoot\System32" -Filter $pat -File -ErrorAction SilentlyContinue
+            }
+          }
+          foreach ($dll in $vcDlls) {
+            Copy-Item -Path $dll.FullName -Destination dist/ -Force
+          }
+          Get-ChildItem -Path dist | Select-Object Name, Length | Format-Table -AutoSize
           Push-Location dist
           7z a -tzip -mx=9 -mmt=on ../muystery-windows-x64.zip *
           Pop-Location
