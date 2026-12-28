@@ -14,6 +14,7 @@ jobs:
     runs-on: windows-2022
     env:
       CUDA_COMPUTE_CAP: "80"
+      NVCC_PREPEND_FLAGS: "-allow-unsupported-compiler"
       SCCACHE_DIR: C:\Users\runneradmin\AppData\Local\Mozilla\sccache
       RUSTC_WRAPPER: sccache
 
@@ -49,8 +50,6 @@ jobs:
 
       - name: Configuration de l'environnement MSVC
         uses: ilammy/msvc-dev-cmd@v1
-        with:
-          toolset: '14.40'
 
       - name: Verrouillage du compilateur hôte NVCC
         shell: pwsh
@@ -60,6 +59,7 @@ jobs:
           Add-Content -Path $env:GITHUB_ENV -Value "NVCC_CCBIN=$clPath" -Encoding utf8
 
       - name: Installation de sccache
+        id: sccache
         uses: mozilla/sccache-action@v0.0.8
 
       - name: Mise en cache de sccache
@@ -80,7 +80,7 @@ jobs:
         run: cargo build --release --features cuda
 
       - name: Statistiques de compilation sccache
-        if: always()
+        if: always() && steps.sccache.conclusion == 'success'
         run: sccache --show-stats
 
       - name: Préparation de l'archive de distribution
