@@ -4005,6 +4005,53 @@ impl MultiverseApp {
                     fields,
                 });
             }
+            "rig_object" => {
+                let target_obj = cmd.get("object_id").and_then(|v| v.as_str()).unwrap_or("");
+                let m_name = cmd.get("model_name").and_then(|v| v.as_str()).unwrap_or("");
+                let skeleton_type = cmd.get("skeleton_type").and_then(|v| v.as_str()).unwrap_or("humanoid");
+                let animation = cmd.get("animation").and_then(|v| v.as_str()).unwrap_or("none");
+
+                let mut found_obj_path = None;
+                let mut found_label = String::from("Objet");
+
+                for obj in &self.placed_scene_objects {
+                    if (target_obj.is_empty() || obj.id.starts_with(target_obj)) && obj.obj_path.is_some() {
+                        found_obj_path = obj.obj_path.clone();
+                        found_label = obj.label.clone();
+                        break;
+                    }
+                }
+
+                if found_obj_path.is_none() {
+                    for instances in self.model_instances.values() {
+                        for inst in instances {
+                            let (op, _) = crate::data_editor::extract_obj_and_mtl_paths(None, &inst.data);
+                            if !op.is_empty() && (target_obj.is_empty() || inst.instance_id.to_string().starts_with(target_obj)) {
+                                found_obj_path = Some(op);
+                                found_label = inst.data.get("label").and_then(|l| l.as_str()).unwrap_or("Objet").to_string();
+                                break;
+                            }
+                        }
+                        if found_obj_path.is_some() { break; }
+                    }
+                }
+
+                if let Some(ref path) = found_obj_path {
+                    let pipeline = crate::rigging::RiggingPipeline::new();
+                    match pipeline.rig_mesh(path, skeleton_type) {
+                        Ok(res) => {
+                            let msg = format!("Armature RigNet générée : {} os liés pour « {} » (anim : {})", res.joints_count, found_label, animation);
+                            self.add_log_message(msg.clone());
+                            self.llm_status = msg;
+                        }
+                        Err(err) => {
+                            self.add_log_message(format!("Échec du rigging de « {} » : {err}", found_label));
+                        }
+                    }
+                } else {
+                    self.add_log_message(format!("Aucun maillage 3D localisé pour le rigging demandé ({target_obj})"));
+                }
+            }
             "route_model" => {
                 let model_name = cmd.get("model_name").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let user_prompt = cmd

@@ -4,6 +4,7 @@ pub mod hub;
 pub mod llm;
 pub mod llm_rules;
 pub mod onair;
+pub mod rigging;
 pub mod triposr;
 pub mod tsr;
 mod model;

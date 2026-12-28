@@ -26,11 +26,6 @@ peers_cache_*.json
 *.gguf
 /tsr/models
 /tsr/__pycache__
-/models/models
-models/model.ckpt
-models/rmbg.onnx
-models/triposr_triplane.onnx
-models/triposr_decoder.safetensors
 output_mesh.obj
 /objects
 bundle_d98e1a94-c382-49f4-99a4-068715e43340.json
