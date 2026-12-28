@@ -14,16 +14,36 @@ jobs:
     runs-on: windows-latest
     env:
       CUDA_COMPUTE_CAP: "80"
+      NVCC_PREPEND_FLAGS: "-allow-unsupported-compiler"
+      SCCACHE_DIR: C:\Users\runneradmin\AppData\Local\Mozilla\sccache
+      RUSTC_WRAPPER: sccache
 
     steps:
       - name: Récupération du dépôt
         uses: actions/checkout@v4
 
+      - name: Mise en cache de CUDA Toolkit
+        id: cuda-cache
+        uses: actions/cache@v4
+        with:
+          path: C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.6
+          key: cuda-12.6.2-windows
+
       - name: Installation de CUDA Toolkit
+        if: steps.cuda-cache.outputs.cache-hit != 'true'
         uses: Jimver/cuda-toolkit@v0.2.21
         with:
-          cuda: '12.4.1'
+          cuda: '12.6.2'
           method: 'network'
+
+      - name: Configuration de l'environnement CUDA
+        if: steps.cuda-cache.outputs.cache-hit == 'true'
+        shell: pwsh
+        run: |
+          $cudaPath = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.6"
+          Add-Content -Path $env:GITHUB_PATH -Value "$cudaPath\bin" -Encoding utf8
+          Add-Content -Path $env:GITHUB_ENV -Value "CUDA_PATH=$cudaPath" -Encoding utf8
+          Add-Content -Path $env:GITHUB_ENV -Value "CUDA_PATH_V12_6=$cudaPath" -Encoding utf8
 
       - name: Installation de la chaîne Rust
         uses: dtolnay/rust-toolchain@stable
@@ -31,11 +51,29 @@ jobs:
       - name: Configuration de l'environnement MSVC
         uses: ilammy/msvc-dev-cmd@v1
 
+      - name: Installation de sccache
+        uses: mozilla/sccache-action@v0.0.8
+
+      - name: Mise en cache de sccache
+        uses: actions/cache@v4
+        with:
+          path: C:\Users\runneradmin\AppData\Local\Mozilla\sccache
+          key: sccache-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            sccache-${{ runner.os }}-
+
       - name: Mise en cache des dépendances Cargo
         uses: Swatinem/rust-cache@v2
+        with:
+          cache-all-crates: "true"
+          cache-targets: "true"
 
       - name: Compilation en mode release
         run: cargo build --release
+
+      - name: Statistiques de compilation sccache
+        if: always()
+        run: sccache --show-stats
 
       - name: Préparation de l'archive de distribution
         shell: pwsh
