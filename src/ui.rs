@@ -2513,10 +2513,12 @@ impl GpuSceneRenderer {
         let is_iso = view_mode == ViewMode::Isometric;
         voxel_terrain.update_mesh(camera_coords, is_iso, device);
 
-        let cloud_delta = (camera_coords[0] - self.last_cloud_cam_pos[0]).abs().max((camera_coords[2] - self.last_cloud_cam_pos[2]).abs());
-        if self.cloud_mesh.is_none() || cloud_delta > 24.0 {
-            self.last_cloud_cam_pos = camera_coords;
-            self.cloud_mesh = Some(generate_scientific_cloud_mesh(device, camera_coords));
+        if !is_iso {
+            let cloud_delta = (camera_coords[0] - self.last_cloud_cam_pos[0]).abs().max((camera_coords[2] - self.last_cloud_cam_pos[2]).abs());
+            if self.cloud_mesh.is_none() || cloud_delta > 24.0 {
+                self.last_cloud_cam_pos = camera_coords;
+                self.cloud_mesh = Some(generate_scientific_cloud_mesh(device, camera_coords));
+            }
         }
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -2580,14 +2582,16 @@ impl GpuSceneRenderer {
                 pass.draw_indexed(0..*t_count, 0, 0..1);
             }
 
-            if let (Some((_t_ubuf, t_bg)), Some((c_vbuf, c_ibuf, c_count))) = (
-                self.terrain_uniform.as_ref(),
-                self.cloud_mesh.as_ref(),
-            ) {
-                pass.set_bind_group(0, t_bg, &[]);
-                pass.set_vertex_buffer(0, c_vbuf.slice(..));
-                pass.set_index_buffer(c_ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..*c_count, 0, 0..1);
+            if !is_iso {
+                if let (Some((_t_ubuf, t_bg)), Some((c_vbuf, c_ibuf, c_count))) = (
+                    self.terrain_uniform.as_ref(),
+                    self.cloud_mesh.as_ref(),
+                ) {
+                    pass.set_bind_group(0, t_bg, &[]);
+                    pass.set_vertex_buffer(0, c_vbuf.slice(..));
+                    pass.set_index_buffer(c_ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..*c_count, 0, 0..1);
+                }
             }
 
             for (idx, obj) in objects.iter().enumerate() {
@@ -3356,6 +3360,7 @@ impl MultiverseApp {
         }
 
         self.llm_status = "Compréhension de l'intention en cours...".to_string();
+        let available_positions = self.compute_available_placement_positions(6);
         let engine = self.llm_engine.clone();
         let sender = self.action_sender.clone();
         let models_summary: Vec<serde_json::Value> = self
@@ -3396,6 +3401,7 @@ impl MultiverseApp {
             "available_models": models_summary,
             "last_generated_image": last_image,
             "has_deepseek_api_key": !self.deepseek_api_key.trim().is_empty(),
+            "available_placement_positions": available_positions,
         });
         let peers_context = serde_json::to_string(&context_payload).unwrap_or_else(|_| "{}".to_string());
 
@@ -3862,7 +3868,10 @@ impl MultiverseApp {
                             p.get(2).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
                         ]
                     } else {
-                        [(self.placed_scene_objects.len() as f32) * 2.0, 0.0, 0.0]
+                        self.compute_available_placement_positions(1)
+                            .first()
+                            .copied()
+                            .unwrap_or([(self.placed_scene_objects.len() as f32) * 2.0, 0.0, 0.0])
                     };
                     let new_id = Uuid::new_v4().to_string();
                     let mut placed_obj = ScenePlacedObject {
@@ -4494,6 +4503,49 @@ impl MultiverseApp {
             self.target_camera_pitch = 0.0;
         }
         self.camera_velocity = [0.0; 3];
+    }
+
+    pub fn compute_available_placement_positions(&mut self, count: usize) -> Vec<[f32; 3]> {
+        let mut available = Vec::with_capacity(count);
+        let forward_yaw = self.camera_yaw;
+        let origin_x = self.camera_coords[0];
+        let origin_z = self.camera_coords[2];
+        let cam_y = self.camera_coords[1];
+
+        let distance_rings = [2.5f32, 4.0, 6.0, 8.5, 11.0];
+        let angle_offsets = [0.0f32, 0.45, -0.45, 0.9, -0.9, 1.4, -1.4, std::f32::consts::PI];
+
+        for &dist in &distance_rings {
+            for &angle_offset in &angle_offsets {
+                let angle = forward_yaw + angle_offset;
+                let cand_x = (origin_x + angle.sin() * dist * 10.0).round() / 10.0;
+                let cand_z = (origin_z + angle.cos() * dist * 10.0).round() / 10.0;
+
+                let min_clearance = 1.8f32;
+                let collides = self.placed_scene_objects.iter().any(|obj| {
+                    let dx = obj.position[0] - cand_x;
+                    let dz = obj.position[2] - cand_z;
+                    let obj_radius = (obj.scale[0].max(obj.scale[2]) * 1.2).max(1.0);
+                    (dx * dx + dz * dz).sqrt() < (min_clearance + obj_radius)
+                });
+
+                if !collides {
+                    let ground_y = self.sample_environment_height(cand_x, cand_z, cam_y);
+                    let rounded_y = (ground_y * 10.0).round() / 10.0;
+                    available.push([cand_x, rounded_y, cand_z]);
+                    if available.len() >= count {
+                        return available;
+                    }
+                }
+            }
+        }
+
+        if available.is_empty() {
+            let ground_y = self.sample_environment_height(origin_x + 2.0, origin_z + 2.0, cam_y);
+            available.push([origin_x + 2.0, (ground_y * 10.0).round() / 10.0, origin_z + 2.0]);
+        }
+
+        available
     }
 }
 
@@ -6676,8 +6728,12 @@ impl eframe::App for MultiverseApp {
                             };
                             let current_biome = sample_biome(self.camera_coords[0], self.camera_coords[2]);
                             let biome_name = current_biome.display_name();
-                            let cloud_tier_suffix = if let Some(tier) = classify_cloud_tier(self.camera_coords[1]) {
-                                format!(" · {}", tier.display_name())
+                            let cloud_tier_suffix = if !is_iso {
+                                if let Some(tier) = classify_cloud_tier(self.camera_coords[1]) {
+                                    format!(" · {}", tier.display_name())
+                                } else {
+                                    String::new()
+                                }
                             } else {
                                 String::new()
                             };
