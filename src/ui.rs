@@ -988,19 +988,36 @@ pub fn sample_biome(world_x: f32, world_z: f32) -> BiomeKind {
     let sz = world_z + oz;
     let temp = (sx * 0.007).sin() * 0.5 + (sz * 0.009).cos() * 0.5;
     let humidity = ((sx + 120.0) * 0.008).cos() * 0.5 + ((sz - 80.0) * 0.006).sin() * 0.5;
-    let relief = ((sx * 0.012).cos() * (sz * 0.012).sin()).abs();
+    let r1 = (sx * 0.018).sin() * (sz * 0.018).cos();
+    let r2 = ((sx + 40.0) * 0.032).cos() * ((sz - 25.0) * 0.032).sin() * 0.5;
+    let relief = (r1 + r2).abs();
 
-    if relief > 0.44 && temp < 0.25 {
+    if relief > 0.32 && temp < 0.32 {
         BiomeKind::Mountains
-    } else if temp < -0.22 {
+    } else if temp < -0.18 {
         BiomeKind::Snow
-    } else if temp > 0.22 && humidity < 0.0 {
+    } else if temp > 0.18 && humidity < -0.05 {
         BiomeKind::Desert
-    } else if relief > 0.28 {
+    } else if relief > 0.22 {
         BiomeKind::Plateau
     } else {
         BiomeKind::Plains
     }
+}
+
+/// Échantillonne une heightmap multi-octaves déterministe servant de socle commun à l'ensemble du monde
+pub fn sample_global_heightmap(world_x: f32, world_z: f32) -> f32 {
+    let [ox, oz] = get_world_seed_offset();
+    let sx = world_x + ox;
+    let sz = world_z + oz;
+
+    // Ondulations régionales créant de vrais vallons et dépressions (creux)
+    let macro_wave = (sx * 0.016).sin() * (sz * 0.014).cos() * 6.5;
+    // Collines et vallées secondaires perceptibles à l'échelle d'un ou deux chunks
+    let meso_wave = ((sx + 42.0) * 0.045).cos() * ((sz - 38.0) * 0.042).sin() * 3.2;
+    // Micro-topographie de terrain accidenté
+    let micro_wave = ((sx * 0.11 + 14.0).sin() * (sz * 0.11 - 9.0).cos()) * 1.1;
+    macro_wave + meso_wave + micro_wave
 }
 
 /// Relief géologique procédural continu adapté aux biomes naturels
@@ -1009,32 +1026,54 @@ pub fn procedural_base_height(world_x: f32, world_z: f32) -> f32 {
     let sx = world_x + ox;
     let sz = world_z + oz;
     let biome = sample_biome(world_x, world_z);
-    let scale1 = 0.032f32;
-    let scale2 = 0.085f32;
-    let base_wave = (sx * scale1).sin() * (sz * scale1).cos() * 1.5;
-    let micro_wave = ((sx + 12.0) * scale2).cos() * ((sz - 8.0) * scale2).sin() * 0.5;
-    let base = base_wave + micro_wave;
+    let base = sample_global_heightmap(world_x, world_z);
+    let r1 = (sx * 0.018).sin() * (sz * 0.018).cos();
+    let r2 = ((sx + 40.0) * 0.032).cos() * ((sz - 25.0) * 0.032).sin() * 0.5;
+    let relief = (r1 + r2).abs();
+    let temp = (sx * 0.007).sin() * 0.5 + (sz * 0.009).cos() * 0.5;
 
     match biome {
-        BiomeKind::Plains => base * 0.8 + 1.0,
+        BiomeKind::Plains => {
+            let rolling = (sx * 0.038).sin() * (sz * 0.038).cos() * 2.8;
+            base * 0.85 + rolling
+        }
         BiomeKind::Desert => {
-            let dune = (sx * 0.025 + (sz * 0.015).sin() * 1.8).sin() * 2.2;
-            base * 0.4 + dune + 0.8
+            let dune = (sx * 0.038 + (sz * 0.022).sin() * 2.4).sin() * 4.2;
+            base * 0.45 + dune
         }
         BiomeKind::Snow => {
-            let peak = (sx * 0.042).cos() * (sz * 0.042).sin() * 3.4;
-            base * 1.1 + peak + 5.5
+            let peak = (sx * 0.048).cos() * (sz * 0.048).sin() * 5.2;
+            base * 0.9 + peak + 3.0
         }
         BiomeKind::Plateau => {
-            let raw_h = (sx * 0.028).sin() * 3.5 + (sz * 0.028).cos() * 3.5 + 5.0;
-            let terraced = (raw_h * 0.5).floor() * 2.0;
-            terraced + base * 0.2
+            let raw_h = (sx * 0.032).sin() * 4.2 + (sz * 0.032).cos() * 4.2 + 6.0;
+            let terrace_level = raw_h * 0.45;
+            let frac = terrace_level - terrace_level.floor();
+            let smooth_step = frac * frac * (3.0 - 2.0 * frac);
+            let terraced = (terrace_level.floor() + smooth_step * 0.4) * 2.4;
+            let plateau_h = base * 0.35 + terraced - 1.5;
+            if temp < 0.32 && relief > 0.28 {
+                let blend = ((relief - 0.28) / 0.04).clamp(0.0, 1.0);
+                let ridge1 = 1.0 - ((sx * 0.042).sin() * (sz * 0.042).cos()).abs();
+                let ridge2 = 1.0 - (((sx + 30.0) * 0.085).cos() * ((sz - 20.0) * 0.085).sin()).abs();
+                let mtn_h = base * 0.6 + (ridge1 * 7.5 + ridge2 * 4.2).powf(1.22) - 1.0;
+                plateau_h * (1.0 - blend) + mtn_h * blend
+            } else {
+                plateau_h
+            }
         }
         BiomeKind::Mountains => {
-            let ridge1 = 1.0 - ((sx * 0.03).sin() * (sz * 0.03).cos()).abs();
-            let ridge2 = 1.0 - (((sx + 25.0) * 0.06).cos() * ((sz - 15.0) * 0.06).sin()).abs();
-            let ridge = (ridge1 * 6.0 + ridge2 * 3.8).powf(1.15);
-            base * 0.5 + ridge + 2.0
+            let ridge1 = 1.0 - ((sx * 0.042).sin() * (sz * 0.042).cos()).abs();
+            let ridge2 = 1.0 - (((sx + 30.0) * 0.085).cos() * ((sz - 20.0) * 0.085).sin()).abs();
+            let ridge = (ridge1 * 7.5 + ridge2 * 4.2).powf(1.22);
+            let mtn_h = base * 0.6 + ridge - 1.0;
+            if relief < 0.36 {
+                let plateau_h = base * 0.35 + 4.2;
+                let blend = ((relief - 0.32) / 0.04).clamp(0.0, 1.0);
+                plateau_h * (1.0 - blend) + mtn_h * blend
+            } else {
+                mtn_h
+            }
         }
     }
 }
@@ -1042,7 +1081,13 @@ pub fn procedural_base_height(world_x: f32, world_z: f32) -> f32 {
 /// Échantillonne le champ de distance signée des galeries, grottes et cavernes 3D
 #[inline]
 pub fn sample_cave_sdf(wx: f32, wy: f32, wz: f32, ground_y: f32) -> f32 {
-    if wy > ground_y - 1.8 || wy < TERRAIN_Y_MIN + 0.8 {
+    let surface_cover = 1.35f32;
+    if wy > ground_y - surface_cover || wy < TERRAIN_Y_MIN + 0.8 {
+        return 10.0;
+    }
+    // Prévention des intersections fragiles avec les crevasses ouvertes
+    let crev_d = sample_crevasse_sdf(wx, wy, wz, ground_y);
+    if crev_d < 1.8 {
         return 10.0;
     }
     let [ox, oz] = get_world_seed_offset();
@@ -1079,11 +1124,12 @@ pub fn sample_cave_sdf(wx: f32, wy: f32, wz: f32, ground_y: f32) -> f32 {
 
     let min_tunnel = d_upper.min(d_deep).min(d_shaft);
 
+    let ceiling_margin = ground_y - surface_cover - wy;
     if min_tunnel < 0.0 {
-        min_tunnel
+        min_tunnel.max(-ceiling_margin)
     } else if chamber > 0.38 {
         let chamber_dist = -(chamber - 0.38) * 2.8 + wall_karst;
-        chamber_dist.min(min_tunnel)
+        chamber_dist.max(-ceiling_margin).min(min_tunnel)
     } else {
         10.0
     }
@@ -1523,17 +1569,71 @@ impl VoxelTerrain {
     }
 
     pub fn sample_height(&self, world_x: f32, world_z: f32) -> f32 {
+        self.sample_height_at(world_x, world_z, None)
+    }
+
+    pub fn sample_height_at(&self, world_x: f32, world_z: f32, ref_feet_y: Option<f32>) -> f32 {
         let base_y = procedural_base_height(world_x, world_z);
-        let mut max_y = base_y + 6.0;
+        let mut max_y = base_y + 8.0;
         for s in &self.slabs {
             if s.op == TerrainOpKind::Fill {
                 let top = s.center[1] + s.half_height;
                 if top > max_y { max_y = top; }
             }
         }
+        let min_y = TERRAIN_Y_MIN + 0.2;
+        let step = 0.12f32;
+
+        if let Some(target_feet) = ref_feet_y {
+            let mut candidate_floors = Vec::new();
+            let mut y = max_y + 1.2;
+            let mut was_air = self.sample_sdf([world_x, y, world_z]) > 0.0;
+
+            while y >= min_y {
+                let val = self.sample_sdf([world_x, y, world_z]);
+                let is_solid = val <= 0.0;
+
+                if was_air && is_solid {
+                    let clearance_low = self.sample_sdf([world_x, y + 0.45, world_z]);
+                    let clearance_mid = self.sample_sdf([world_x, y + 1.10, world_z]);
+                    let clearance_high = self.sample_sdf([world_x, y + 1.65, world_z]);
+
+                    if clearance_low > 0.0 && clearance_mid > 0.0 && clearance_high > 0.0 {
+                        candidate_floors.push(y);
+                    }
+                }
+                was_air = !is_solid;
+                y -= step;
+            }
+
+            if !candidate_floors.is_empty() {
+                let immediate = candidate_floors
+                    .iter()
+                    .filter(|&&f| f >= target_feet - 3.8 && f <= target_feet + 1.25)
+                    .min_by(|&&a, &&b| {
+                        (a - target_feet).abs().partial_cmp(&(b - target_feet).abs()).unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                if let Some(&floor) = immediate {
+                    return floor;
+                }
+
+                let floor_below = candidate_floors
+                    .iter()
+                    .filter(|&&f| f <= target_feet + 0.35)
+                    .max_by(|&&a, &&b| a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal));
+                if let Some(&floor) = floor_below {
+                    return floor;
+                }
+
+                let closest = candidate_floors
+                    .iter()
+                    .min_by(|&&a, &&b| (a - target_feet).abs().partial_cmp(&(b - target_feet).abs()).unwrap_or(std::cmp::Ordering::Equal));
+                if let Some(&floor) = closest {
+                    return floor;
+                }
+            }
+        }
         let mut y = max_y + 1.0;
-        let min_y = TERRAIN_Y_MIN;
-        let step = 0.10f32;
         while y >= min_y {
             let val = self.sample_sdf([world_x, y, world_z]);
             if val <= 0.0 {
@@ -5731,7 +5831,7 @@ impl eframe::App for MultiverseApp {
                     }
 
                     let current_ground = self.sample_environment_height(self.camera_coords[0], self.camera_coords[2], self.camera_coords[1]);
-                    let is_on_ground = self.camera_coords[1] <= current_ground + 1.75 + 0.08;
+                    let mut is_on_ground = (self.camera_coords[1] - (current_ground + 1.75)).abs() <= 0.12 && self.camera_velocity[1].abs() <= 1.0;
 
                     let has_energy = self.solar_charge > 0.01;
                     let is_jetpack_active = !is_on_ground && do_jump && has_energy;
@@ -5781,29 +5881,43 @@ impl eframe::App for MultiverseApp {
                     };
 
                     let next_ground = self.sample_environment_height(next_x, next_z, self.camera_coords[1]);
-                    let effective_ground = if !is_on_ground && !has_energy && next_ground > player_feet {
-                        // Chute libre sans énergie : blocage horizontal contre les rebords sans élévation
+                    let alt_drop = player_feet - next_ground;
+
+                    let effective_ground = if next_ground <= player_feet + mantle_reach {
+                        self.camera_coords[0] = next_x;
+                        self.camera_coords[2] = next_z;
+                        if next_ground > player_feet {
+                            if is_on_ground {
+                                self.camera_coords[1] = next_ground + 1.75;
+                            } else if has_energy {
+                                let lift = next_ground - player_feet;
+                                self.solar_charge = (self.solar_charge - lift * 0.05).max(0.0);
+                                self.camera_coords[1] = next_ground + 1.75;
+                            }
+                        } else if alt_drop > 0.28 {
+                            // Rupture de contiguïté altimétrique : libération immédiate de l'appui au sol pour chute libre fluide
+                            is_on_ground = false;
+                        }
+                        next_ground
+                    } else if !is_on_ground && !has_energy && next_ground > player_feet {
                         self.camera_velocity[0] = 0.0;
                         self.camera_velocity[2] = 0.0;
                         current_ground
-                    } else if next_ground <= player_feet + mantle_reach {
-                        self.camera_coords[0] = next_x;
-                        self.camera_coords[2] = next_z;
-                        if next_ground > player_feet && !is_on_ground && has_energy {
-                            let lift = next_ground - player_feet;
-                            self.solar_charge = (self.solar_charge - lift * 0.05).max(0.0);
-                            self.camera_coords[1] = next_ground + 1.75;
-                        }
-                        next_ground
                     } else {
                         let ground_x = self.sample_environment_height(next_x, self.camera_coords[2], self.camera_coords[1]);
                         let can_move_x = ground_x <= player_feet + mantle_reach && (is_on_ground || has_energy || ground_x <= player_feet);
                         if can_move_x {
                             self.camera_coords[0] = next_x;
-                            if ground_x > player_feet && !is_on_ground && has_energy {
-                                let lift = ground_x - player_feet;
-                                self.solar_charge = (self.solar_charge - lift * 0.05).max(0.0);
-                                self.camera_coords[1] = ground_x + 1.75;
+                            if ground_x > player_feet {
+                                if is_on_ground {
+                                    self.camera_coords[1] = ground_x + 1.75;
+                                } else if has_energy {
+                                    let lift = ground_x - player_feet;
+                                    self.solar_charge = (self.solar_charge - lift * 0.05).max(0.0);
+                                    self.camera_coords[1] = ground_x + 1.75;
+                                }
+                            } else if player_feet - ground_x > 0.28 {
+                                is_on_ground = false;
                             }
                         } else {
                             self.camera_velocity[0] = 0.0;
@@ -5813,10 +5927,16 @@ impl eframe::App for MultiverseApp {
                         let can_move_z = ground_z <= player_feet + mantle_reach && (is_on_ground || has_energy || ground_z <= player_feet);
                         if can_move_z {
                             self.camera_coords[2] = next_z;
-                            if ground_z > player_feet && !is_on_ground && has_energy {
-                                let lift = ground_z - player_feet;
-                                self.solar_charge = (self.solar_charge - lift * 0.05).max(0.0);
-                                self.camera_coords[1] = ground_z + 1.75;
+                            if ground_z > player_feet {
+                                if is_on_ground {
+                                    self.camera_coords[1] = ground_z + 1.75;
+                                } else if has_energy {
+                                    let lift = ground_z - player_feet;
+                                    self.solar_charge = (self.solar_charge - lift * 0.05).max(0.0);
+                                    self.camera_coords[1] = ground_z + 1.75;
+                                }
+                            } else if player_feet - ground_z > 0.28 {
+                                is_on_ground = false;
                             }
                         } else {
                             self.camera_velocity[2] = 0.0;
@@ -5825,11 +5945,7 @@ impl eframe::App for MultiverseApp {
                         self.sample_environment_height(self.camera_coords[0], self.camera_coords[2], self.camera_coords[1])
                     };
 
-                    let min_cam_y = if !is_on_ground && !has_energy {
-                        current_ground + 1.75
-                    } else {
-                        effective_ground + 1.75
-                    };
+                    let min_cam_y = effective_ground + 1.75;
 
                     // Simulation de pesanteur et propulsion jetpack solaire
                     const GRAVITY: f32 = 14.0;
@@ -7605,9 +7721,15 @@ fn delete_instance_disk_files(obj_p: &str, mtl_p: &str) {
 
 impl MultiverseApp {
     /// Calcule la hauteur du sol physique en tenant compte du relief et des formes TripoSR
-    pub fn sample_environment_height(&mut self, world_x: f32, world_z: f32, current_cam_y: f32) -> f32 {
-        let mut ground = self.voxel_terrain.sample_height(world_x, world_z);
+    pub fn sample_environment_height(&mut self, world_x: f32, world_z: f32, current_cam_y: f32) -> f32 { let mut ground = self.voxel_terrain.sample_height(world_x, world_z);
         let player_feet = current_cam_y - 1.75;
+        let feet_ref = if self.view_mode == ViewMode::FirstPerson {
+            Some(player_feet)
+        } else {
+            None
+        };
+        let mut ground = self.voxel_terrain.sample_height_at(world_x, world_z, feet_ref);
+
         for obj in &mut self.placed_scene_objects {
             obj.ensure_collider();
             if let Some(obj_y) = obj.sample_top_height(world_x, world_z) {
