@@ -112,7 +112,16 @@ jobs:
           foreach ($pattern in $cudaDlls) {
             Get-ChildItem -Path "$cudaPath\bin" -Filter $pattern -File -ErrorAction SilentlyContinue | Copy-Item -Destination dist/ -Force
           }
-          Compress-Archive -Path dist/* -DestinationPath muystery-windows-x64.zip
+          if ($env:VCToolsRedistDir) {
+            Get-ChildItem -Path "$env:VCToolsRedistDir\x64\Microsoft.VC*.CRT" -Filter "*.dll" -File -ErrorAction SilentlyContinue | Copy-Item -Destination dist/ -Force
+          } else {
+            Get-ChildItem -Path "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Redist\MSVC" -Recurse -Filter "*.dll" -File -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match '\\x64\\Microsoft\.VC\d+\.CRT\\' } |
+              Copy-Item -Destination dist/ -Force
+          }
+          Push-Location dist
+          7z a -tzip -mx=9 -mmt=on ../muystery-windows-x64.zip *
+          Pop-Location
 
       - name: Archivage de l'exécutable Windows
         uses: actions/upload-artifact@v4
