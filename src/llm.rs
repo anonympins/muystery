@@ -1,6 +1,7 @@
 use crate::llm_rules::{
     RULE_DEFAULT_INTENT,
 };
+use futures::StreamExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -177,11 +178,22 @@ impl LlmEngine {
                         error!(model = %model_path, %err, "Erreur lors du chargement du modèle LLM");
                     }
                 }
-            } else if let Ok(mut status) = status_slot.lock() {
+            } else {
+                let has_deepseek = load_secret_from_vault(VAULT_DEEPSEEK_KEY).is_some();
                 if let Ok(mut state) = state_slot.lock() {
-                    *state = ModelLoadingState::Unloaded;
+                    *state = if has_deepseek {
+                        ModelLoadingState::Ready
+                    } else {
+                        ModelLoadingState::Unloaded
+                    };
                 }
-                *status = "Modèle non chargé (aucun fichier GGUF local)".to_string();
+                if let Ok(mut status) = status_slot.lock() {
+                    *status = if has_deepseek {
+                        "DeepSeek API prêt (repli GGUF CUDA possible)".to_string()
+                    } else {
+                        "Modèle non chargé (aucun fichier GGUF local ni clé DeepSeek)".to_string()
+                    };
+                }
             }
         });
 
@@ -317,6 +329,36 @@ impl LlmEngine {
         }
         let _guard = GenerationScopeGuard(self.is_generating.clone());
 
+        // 1. Priorité à DeepSeek API si la clé est configurée dans le coffre-fort
+        if let Some(api_key) = load_secret_from_vault(VAULT_DEEPSEEK_KEY) {
+            if !api_key.trim().is_empty() {
+                let mut deepseek_buffer = String::new();
+                let ds_res = {
+                    let status_slot = self.status_message.clone();
+                    let abort_flag = self.abort_flag.clone();
+                    match tokio::runtime::Handle::try_current() {
+                        Ok(handle) => handle.block_on(generate_with_deepseek(
+                            &api_key,
+                            system_rule,
+                            user_prompt,
+                            context_json,
+                            &status_slot,
+                            &abort_flag,
+                            |token| {
+                                deepseek_buffer.push_str(token);
+                                on_token(token.to_string());
+                            },
+                        )),
+                        Err(_) => Err("Runtime asynchrone non disponible pour DeepSeek".into()),
+                    }
+                };
+                match ds_res {
+                    Ok(full_output) => return parse_generation_output(&full_output),
+                    Err(err) => warn!(%err, "Échec de DeepSeek API, repli sur le modèle GGUF local avec CUDA"),
+                }
+            }
+        }
+
         let raw_generation = {
             let mut guard = self.context.lock().map_err(|_| "Verrouillage du contexte LLM impossible")?;
             if let Some(ctx) = guard.as_mut() {
@@ -331,35 +373,122 @@ impl LlmEngine {
             }
         };
 
-        let trimmed = raw_generation.trim();
-        if trimmed.starts_with("<window") || trimmed.contains("```xml") {
-            let node = parse_xml_to_node(trimmed)?;
-            Ok(LlmOutput::UiWindow(node))
-        } else if (trimmed.starts_with('{') && trimmed.ends_with('}'))
-            || (trimmed.starts_with('[') && trimmed.ends_with(']'))
-            || trimmed.contains("```json")
-        {
-            let clean_json = trimmed
-                .strip_prefix("```json")
-                .unwrap_or(trimmed)
-                .trim_end_matches("```")
-                .trim();
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(clean_json) {
-                if let Some(commands) = val.get("commands").and_then(|c| c.as_array()) {
-                    Ok(LlmOutput::CommandBatch(commands.clone()))
-                } else {
-                    Ok(LlmOutput::JsonAction(val))
-                }
-            } else {
-                Ok(LlmOutput::TextResponse(raw_generation))
-            }
-        } else {
-            Ok(LlmOutput::TextResponse(raw_generation))
-        }
+        parse_generation_output(&raw_generation)
     }
 
     pub fn abort(&self) {
         self.abort_flag.store(true, Ordering::SeqCst);
+    }
+}
+
+async fn generate_with_deepseek<F: FnMut(&str)>(
+    api_key: &str,
+    system_rule: &str,
+    user_prompt: &str,
+    context_json: &str,
+    status_slot: &Arc<Mutex<String>>,
+    abort_flag: &Arc<AtomicBool>,
+    mut on_token: F,
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    if let Ok(mut status) = status_slot.lock() {
+        *status = "Inférence DeepSeek (cloud)...".to_string();
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(120))
+        .build()?;
+
+    let payload = serde_json::json!({
+        "model": "deepseek-chat",
+        "messages": [
+            {
+                "role": "system",
+                "content": format!("{system_rule}\nContexte du système : {context_json}")
+            },
+            {
+                "role": "user",
+                "content": user_prompt
+            }
+        ],
+        "stream": true,
+        "temperature": 0.2
+    });
+
+    let response = client
+        .post("https://api.deepseek.com/chat/completions")
+        .bearer_auth(api_key.trim())
+        .json(&payload)
+        .send()
+        .await?;
+
+    if !response.status().is_success() {
+        let status_code = response.status();
+        let err_text = response.text().await.unwrap_or_default();
+        return Err(format!("Erreur HTTP DeepSeek {status_code} : {err_text}").into());
+    }
+
+    let mut full_text = String::new();
+    let mut stream = response.bytes_stream();
+    let mut buffer = String::new();
+
+    while let Some(chunk_result) = stream.next().await {
+        if abort_flag.load(Ordering::Relaxed) {
+            return Err("Génération interrompue par l'utilisateur".into());
+        }
+        let chunk = chunk_result?;
+        buffer.push_str(&String::from_utf8_lossy(&chunk));
+
+        while let Some(newline_pos) = buffer.find('\n') {
+            let line = buffer[..newline_pos].trim().to_string();
+            buffer = buffer[newline_pos + 1..].to_string();
+
+            if let Some(data) = line.strip_prefix("data:") {
+                let trimmed_data = data.trim();
+                if trimmed_data == "[DONE]" {
+                    break;
+                }
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed_data) {
+                    if let Some(content) = val["choices"][0]["delta"]["content"].as_str() {
+                        full_text.push_str(content);
+                        on_token(content);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(mut status) = status_slot.lock() {
+        *status = "Inférence DeepSeek terminée".to_string();
+    }
+
+    Ok(full_text)
+}
+
+fn parse_generation_output(raw: &str) -> Result<LlmOutput, Box<dyn std::error::Error + Send + Sync>> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("<window") || trimmed.contains("```xml") {
+        let node = parse_xml_to_node(trimmed)?;
+        Ok(LlmOutput::UiWindow(node))
+    } else if (trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+        || trimmed.contains("```json")
+    {
+        let clean_json = trimmed
+            .strip_prefix("```json")
+            .unwrap_or(trimmed)
+            .trim_end_matches("```")
+            .trim();
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(clean_json) {
+            if let Some(commands) = val.get("commands").and_then(|c| c.as_array()) {
+                Ok(LlmOutput::CommandBatch(commands.clone()))
+            } else {
+                Ok(LlmOutput::JsonAction(val))
+            }
+        } else {
+            Ok(LlmOutput::TextResponse(raw.to_string()))
+        }
+    } else {
+        Ok(LlmOutput::TextResponse(raw.to_string()))
     }
 }
 
@@ -548,16 +677,13 @@ fn load_candle_model<P1: AsRef<Path>, P2: AsRef<Path>>(
 }
 
 fn select_default_device() -> candle_core::Device {
-    match candle_core::Device::cuda_if_available(0) {
-        Ok(cuda_dev) if cuda_dev.is_cuda() => {
+    match candle_core::Device::new_cuda(0) {
+        Ok(cuda_dev) => {
             info!("Périphérique GPU CUDA détecté et sélectionné");
             return cuda_dev;
         }
-        Ok(_) => {
-            info!("CUDA non activé (Candle compilé sans support CUDA ou pilote indisponible)");
-        }
         Err(err) => {
-            warn!(%err, "Erreur lors du test de disponibilité CUDA");
+            warn!(%err, "CUDA non disponible, repli sur Metal ou CPU");
         }
     }
     match candle_core::Device::new_metal(0) {

@@ -536,7 +536,13 @@ impl ScenePlacedObject {
     }
 
     pub fn sample_top_height(&self, world_x: f32, world_z: f32) -> Option<f32> {
-        let collider = self.collider.as_ref()?;
+        self.sample_floor_height(world_x, world_z, None)
+    }
+
+    pub fn sample_all_heights(&self, world_x: f32, world_z: f32) -> Vec<f32> {
+        let Some(collider) = self.collider.as_ref() else {
+            return Vec::new();
+        };
         let dx = world_x - self.position[0];
         let dz = world_z - self.position[2];
         let (sy, cy) = (-self.rotation[1]).sin_cos();
@@ -547,10 +553,10 @@ impl ScenePlacedObject {
         let lz = rz / sc[2];
 
         if lx < collider.local_min[0] || lx > collider.local_max[0] || lz < collider.local_min[2] || lz > collider.local_max[2] {
-            return None;
+            return Vec::new();
         }
 
-        let mut max_local_y: Option<f32> = None;
+        let mut heights = Vec::new();
         for tri in &collider.triangles {
             let [a, b, c] = *tri;
             let min_x = a[0].min(b[0]).min(c[0]) - 0.02;
@@ -569,13 +575,59 @@ impl ScenePlacedObject {
                 let w_b = ((c[2] - a[2]) * (lx - c[0]) + (a[0] - c[0]) * (lz - c[2])) / det;
                 let w_c = 1.0 - w_a - w_b;
                 if w_a >= -0.02 && w_b >= -0.02 && w_c >= -0.02 {
-                    let y = w_a * a[1] + w_b * b[1] + w_c * c[1];
-                    max_local_y = Some(max_local_y.map_or(y, |prev| prev.max(y)));
+                    let local_y = w_a * a[1] + w_b * b[1] + w_c * c[1];
+                    let world_y = self.position[1] + local_y * sc[1];
+                    heights.push(world_y);
                 }
             }
         }
-        let local_y = max_local_y?;
-        Some(self.position[1] + local_y * sc[1])
+        heights.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        heights.dedup_by(|a, b| (*a - *b).abs() < 0.03);
+        heights
+    }
+
+    pub fn sample_floor_height(&self, world_x: f32, world_z: f32, ref_feet_y: Option<f32>) -> Option<f32> {
+        let heights = self.sample_all_heights(world_x, world_z);
+        if heights.is_empty() {
+            return None;
+        }
+
+        if let Some(target_feet) = ref_feet_y {
+            let candidate_floors: Vec<f32> = heights
+                .iter()
+                .copied()
+                .filter(|&h| h <= target_feet + 0.85 && h >= target_feet - 3.8)
+                .collect();
+
+            if candidate_floors.is_empty() {
+                let below: Vec<f32> = heights.iter().copied().filter(|&h| h <= target_feet + 0.35).collect();
+                if let Some(&floor) = below.last() {
+                    return Some(floor);
+                }
+                return heights.first().copied();
+            }
+
+            let floor_below = candidate_floors
+                .iter()
+                .copied()
+                .filter(|&h| h <= target_feet + 0.25)
+                .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+
+            if let Some(floor) = floor_below {
+                return Some(floor);
+            }
+
+            candidate_floors
+                .into_iter()
+                .min_by(|a, b| (a - target_feet).abs().partial_cmp(&(b - target_feet).abs()).unwrap_or(std::cmp::Ordering::Equal))
+        } else {
+            heights.last().copied()
+        }
+    }
+
+    pub fn sample_ceiling_height(&self, world_x: f32, world_z: f32, min_y: f32) -> Option<f32> {
+        let heights = self.sample_all_heights(world_x, world_z);
+        heights.into_iter().find(|&h| h >= min_y)
     }
 }
 
@@ -674,9 +726,14 @@ pub fn sample_rare_material(pos: [f32; 3]) -> Option<RareEssenceKind> {
     }
 }
 
-pub type TerrainGridShape = ConstShape3u32<80, 80, 80>;
+pub const TERRAIN_GRID_X: usize = 128;
+pub const TERRAIN_GRID_Y: usize = 80;
+pub const TERRAIN_GRID_Z: usize = 128;
+pub type TerrainGridShape = ConstShape3u32<128, 80, 128>;
 pub const TERRAIN_VOXEL_SCALE: f32 = 0.50;
+pub const TERRAIN_VOXEL_SCALE_PERSPECTIVE: f32 = 0.85;
 pub const TERRAIN_Y_MIN: f32 = -16.0;
+pub const PERSPECTIVE_FOV_Y_DEG: f32 = 75.0;
 
 /// Classification scientifique des étages de nuages selon l'altitude troposphérique
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -793,8 +850,8 @@ pub fn sample_cumulus_platform_height(wx: f32, wz: f32) -> Option<f32> {
     }
 }
 
-/// Génère le maillage GPU des nuages calculé selon les lois physiques des 3 étages d'altitude
-pub fn generate_scientific_cloud_mesh(device: &wgpu::Device, center_pos: [f32; 3]) -> (wgpu::Buffer, wgpu::Buffer, u32) {
+/// Génère le maillage GPU des nuages strictement confiné à l'emprise physique du terrain actif
+pub fn generate_scientific_cloud_mesh(device: &wgpu::Device, bounds_min: [f32; 2], bounds_max: [f32; 2]) -> (wgpu::Buffer, wgpu::Buffer, u32) {
     let mut vertices: Vec<GpuVertex> = Vec::with_capacity(4096);
     let mut indices: Vec<u32> = Vec::with_capacity(8192);
 
@@ -807,18 +864,15 @@ pub fn generate_scientific_cloud_mesh(device: &wgpu::Device, center_pos: [f32; 3
         indices.extend_from_slice(&[start, start + 1, start + 2, start, start + 2, start + 3]);
     };
 
-    let snap_x = (center_pos[0] / 16.0).floor() * 16.0;
-    let snap_z = (center_pos[2] / 16.0).floor() * 16.0;
     let [ox, oz] = get_world_seed_offset();
 
     // 1. Étage inférieur (0-2 km équivalent) : Cumulus à base plane LCL et dômes convectifs en chou-fleur
     let cumulus_step = 7.0f32;
-    let cumulus_extent = 126.0f32;
     let base_lcl_y = 22.0f32;
-    let mut z = snap_z - cumulus_extent;
-    while z < snap_z + cumulus_extent {
-        let mut x = snap_x - cumulus_extent;
-        while x < snap_x + cumulus_extent {
+    let mut z = bounds_min[1];
+    while z + cumulus_step <= bounds_max[1] {
+        let mut x = bounds_min[0];
+        while x + cumulus_step <= bounds_max[0] {
             let sx = x + ox;
             let sz = z + oz;
             let c1 = (sx * 0.028).sin() * (sz * 0.028).cos();
@@ -867,12 +921,11 @@ pub fn generate_scientific_cloud_mesh(device: &wgpu::Device, center_pos: [f32; 3
 
     // 2. Étage moyen (2-6 km équivalent) : Altocumulus sous ondes de gravité Kelvin-Helmholtz (rouleaux moutonnés)
     let alto_step = 10.0f32;
-    let alto_extent = 160.0f32;
     let alto_mid_y = 44.0f32;
-    let mut az = snap_z - alto_extent;
-    while az < snap_z + alto_extent {
-        let mut ax = snap_x - alto_extent;
-        while ax < snap_x + alto_extent {
+    let mut az = bounds_min[1];
+    while az + alto_step <= bounds_max[1] {
+        let mut ax = bounds_min[0];
+        while ax + alto_step <= bounds_max[0] {
             let sax = ax + ox;
             let saz = az + oz;
             let wave1 = (sax * 0.065 + saz * 0.038).cos();
@@ -912,16 +965,15 @@ pub fn generate_scientific_cloud_mesh(device: &wgpu::Device, center_pos: [f32; 3
 
     // 3. Étage supérieur (6-12 km équivalent) : Cirrus fibratus et uncinus (cristaux de glace cisaillés par le jet-stream)
     let cirrus_step = 14.0f32;
-    let cirrus_extent = 210.0f32;
     let cirrus_high_y = 72.0f32;
     let wind_angle = 0.65f32;
     let cos_w = wind_angle.cos();
     let sin_w = wind_angle.sin();
 
-    let mut cz = snap_z - cirrus_extent;
-    while cz < snap_z + cirrus_extent {
-        let mut cx = snap_x - cirrus_extent;
-        while cx < snap_x + cirrus_extent {
+    let mut cz = bounds_min[1];
+    while cz + cirrus_step <= bounds_max[1] {
+        let mut cx = bounds_min[0];
+        while cx + cirrus_step <= bounds_max[0] {
             let scx = cx + ox;
             let scz = cz + oz;
             let u_wind = scx * cos_w + scz * sin_w;
@@ -1859,12 +1911,13 @@ impl VoxelTerrain {
             self.is_dirty = true;
         }
 
-        let voxel_scale = if is_iso { 0.50f32 } else { TERRAIN_VOXEL_SCALE };
-        let snap_step = if is_iso { 8.0f32 } else { 4.0f32 };
+        let voxel_scale = if is_iso { 0.50f32 } else { TERRAIN_VOXEL_SCALE_PERSPECTIVE };
+        let snap_step = if is_iso { 8.0f32 } else { 6.0f32 };
         let snap_x = (cam_pos[0] / snap_step).floor() * snap_step;
         let snap_z = (cam_pos[2] / snap_step).floor() * snap_step;
-        let half_extent = 39.0 * voxel_scale;
-        let target_origin = [snap_x - half_extent, TERRAIN_Y_MIN, snap_z - half_extent];
+        let half_extent_x = ((TERRAIN_GRID_X as f32 - 1.0) * 0.5) * voxel_scale;
+        let half_extent_z = ((TERRAIN_GRID_Z as f32 - 1.0) * 0.5) * voxel_scale;
+        let target_origin = [snap_x - half_extent_x, TERRAIN_Y_MIN, snap_z - half_extent_z];
 
         let moved = (target_origin[0] - self.origin[0]).abs() > (if is_iso { 6.0 } else { 3.0 })
             || (target_origin[2] - self.origin[2]).abs() > (if is_iso { 6.0 } else { 3.0 });
@@ -1881,9 +1934,9 @@ impl VoxelTerrain {
         let origin = target_origin;
         let chunk_min = target_origin;
         let chunk_max = [
-            origin[0] + 79.0 * voxel_scale,
-            origin[1] + 79.0 * voxel_scale,
-            origin[2] + 79.0 * voxel_scale,
+            origin[0] + (TERRAIN_GRID_X as f32 - 1.0) * voxel_scale,
+            origin[1] + (TERRAIN_GRID_Y as f32 - 1.0) * voxel_scale,
+            origin[2] + (TERRAIN_GRID_Z as f32 - 1.0) * voxel_scale,
         ];
 
         let relevant_slabs: Vec<TerrainSlab> = self
@@ -1918,18 +1971,19 @@ impl VoxelTerrain {
 
         let z_chunks: Vec<(usize, usize)> = (0..num_threads)
             .map(|i| {
-                let z_start = (i * 80) / num_threads;
-                let z_end = ((i + 1) * 80) / num_threads;
+                let z_start = (i * TERRAIN_GRID_Z) / num_threads;
+                let z_end = ((i + 1) * TERRAIN_GRID_Z) / num_threads;
                 (z_start, z_end)
             })
             .filter(|(start, end)| start < end)
             .collect();
 
         // Découpage disjoint du buffer SDF sans réallocation
+        let slice_stride = TERRAIN_GRID_Y * TERRAIN_GRID_X;
         let mut remaining = &mut sdf_buffer[..];
         let mut slices = Vec::with_capacity(z_chunks.len());
         for &(z_start, z_end) in &z_chunks {
-            let len = (z_end - z_start) * 6400;
+            let len = (z_end - z_start) * slice_stride;
             let (head, tail) = remaining.split_at_mut(len);
             slices.push(head);
             remaining = tail;
@@ -1943,16 +1997,16 @@ impl VoxelTerrain {
                         let wz = origin[2] + (z as f32) * v_scale;
 
                         // Pré-calcul du relief par colonne (x, z) : 80 fois moins d'appels trigonométriques
-                        let mut ground_y_col = [0.0f32; 80];
-                        for x in 0..80 {
+                        let mut ground_y_col = [0.0f32; TERRAIN_GRID_X];
+                        for x in 0..TERRAIN_GRID_X {
                             let wx = origin[0] + (x as f32) * v_scale;
                             ground_y_col[x] = procedural_base_height(wx, wz);
                         }
 
-                        for y in 0..80 {
+                        for y in 0..TERRAIN_GRID_Y {
                             let wy = origin[1] + (y as f32) * v_scale;
-                            let y_offset = z_local * 6400 + y * 80;
-                            for x in 0..80 {
+                            let y_offset = z_local * slice_stride + y * TERRAIN_GRID_X;
+                            for x in 0..TERRAIN_GRID_X {
                                 let mut d = wy - ground_y_col[x];
                                 let cave_d = sample_cave_sdf(origin[0] + (x as f32) * v_scale, wy, wz, ground_y_col[x]);
                                 if cave_d < 0.0 {
@@ -1988,7 +2042,11 @@ impl VoxelTerrain {
             &sdf_buffer,
             &TerrainGridShape {},
             [0, 0, 0],
-            [79, 79, 79],
+            [
+                TERRAIN_GRID_X as u32 - 1,
+                TERRAIN_GRID_Y as u32 - 1,
+                TERRAIN_GRID_Z as u32 - 1,
+            ],
             &mut sn_buffer,
         );
 
@@ -2458,10 +2516,10 @@ impl GpuSceneRenderer {
             ]
         } else {
             let aspect = log_w / log_h;
-            let fov_y = 60.0f32.to_radians();
+            let fov_y = PERSPECTIVE_FOV_Y_DEG.to_radians();
             let f = 1.0 / (fov_y * 0.5).tan();
             let near = 0.2f32;
-            let far = 600.0f32;
+            let far = 800.0f32;
             [
                 [f / aspect, 0.0, 0.0, 0.0],
                 [0.0, f, 0.0, 0.0],
@@ -2514,15 +2572,65 @@ impl GpuSceneRenderer {
         }
 
         let is_iso = view_mode == ViewMode::Isometric;
+        let voxel_scale = if is_iso { 0.50f32 } else { TERRAIN_VOXEL_SCALE_PERSPECTIVE };
         voxel_terrain.update_mesh(camera_coords, is_iso, device);
 
         if !is_iso {
-            let cloud_delta = (camera_coords[0] - self.last_cloud_cam_pos[0]).abs().max((camera_coords[2] - self.last_cloud_cam_pos[2]).abs());
-            if self.cloud_mesh.is_none() || cloud_delta > 24.0 {
-                self.last_cloud_cam_pos = camera_coords;
-                self.cloud_mesh = Some(generate_scientific_cloud_mesh(device, camera_coords));
+            let origin_delta = (voxel_terrain.origin[0] - self.last_cloud_cam_pos[0]).abs().max((voxel_terrain.origin[2] - self.last_cloud_cam_pos[2]).abs());
+            if self.cloud_mesh.is_none() || origin_delta > 4.0 {
+                self.last_cloud_cam_pos = voxel_terrain.origin;
+                let t_min = [voxel_terrain.origin[0], voxel_terrain.origin[2]];
+                let t_max = [
+                    voxel_terrain.origin[0] + (TERRAIN_GRID_X as f32 - 1.0) * voxel_scale,
+                    voxel_terrain.origin[2] + (TERRAIN_GRID_Z as f32 - 1.0) * voxel_scale,
+                ];
+                self.cloud_mesh = Some(generate_scientific_cloud_mesh(device, t_min, t_max));
             }
         }
+
+        let is_outdoors = if is_iso {
+            true
+        } else {
+            let ground_y = procedural_base_height(camera_coords[0], camera_coords[2]);
+            if camera_coords[1] < ground_y - 1.2 {
+                let cave_d = sample_cave_sdf(camera_coords[0], camera_coords[1], camera_coords[2], ground_y);
+                let crev_d = sample_crevasse_sdf(camera_coords[0], camera_coords[1], camera_coords[2], ground_y);
+                if cave_d < 0.0 {
+                    false
+                } else if crev_d < 0.0 {
+                    true
+                } else {
+                    let mut has_rock_above = false;
+                    let mut y_test = camera_coords[1] + 0.5;
+                    while y_test <= ground_y + 1.0 {
+                        if voxel_terrain.sample_sdf([camera_coords[0], y_test, camera_coords[2]]) <= 0.0 {
+                            has_rock_above = true;
+                            break;
+                        }
+                        y_test += 0.5;
+                    }
+                    !has_rock_above
+                }
+            } else {
+                let mut rock_overhead = false;
+                let mut y_test = camera_coords[1] + 0.6;
+                let max_test = camera_coords[1] + 10.0;
+                while y_test <= max_test {
+                    if voxel_terrain.sample_sdf([camera_coords[0], y_test, camera_coords[2]]) <= 0.0 {
+                        rock_overhead = true;
+                        break;
+                    }
+                    y_test += 0.6;
+                }
+                !rock_overhead
+            }
+        };
+
+        let clear_color = if is_outdoors {
+            wgpu::Color { r: 0.43, g: 0.65, b: 0.89, a: 1.0 }
+        } else {
+            wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+        };
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("scene_3d_command_encoder"),
@@ -2535,12 +2643,7 @@ impl GpuSceneRenderer {
                     view: color_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 32.0 / 255.0,
-                            g: 58.0 / 255.0,
-                            b: 88.0 / 255.0,
-                            a: 1.0,
-                        }),
+                        load: wgpu::LoadOp::Clear(clear_color),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -4852,7 +4955,7 @@ fn draw_projected_line_segment(
             c2[2] = near;
         }
 
-        let fov_factor = 1.0 / 30.0f32.to_radians().tan();
+        let fov_factor = 1.0 / (PERSPECTIVE_FOV_Y_DEG * 0.5).to_radians().tan();
         let focal = (screen_height * 0.5) * fov_factor;
         let s1 = egui::pos2(center.x + (c1[0] / c1[2]) * focal, center.y - (c1[1] / c1[2]) * focal);
         let s2 = egui::pos2(center.x + (c2[0] / c2[2]) * focal, center.y - (c2[1] / c2[2]) * focal);
@@ -4886,7 +4989,7 @@ fn transform_and_project_point(
         let screen_pos = egui::pos2(center_screen.x + x1 * zoom_scale, center_screen.y - y1 * zoom_scale);
         (screen_pos, z2, true)
     } else {
-        let fov_factor = 1.0 / 30.0f32.to_radians().tan();
+        let fov_factor = 1.0 / (PERSPECTIVE_FOV_Y_DEG * 0.5).to_radians().tan();
         let focal = (screen_height * 0.5) * fov_factor;
         let visible = z2 > 0.25;
         let effective_dist = z2.max(0.25);
@@ -6223,9 +6326,11 @@ impl eframe::App for MultiverseApp {
                     };
 
                     let next_ground = self.sample_environment_height(next_x, next_z, self.camera_coords[1]);
+                    let next_ceiling = self.sample_environment_ceiling(next_x, next_z, next_ground + 1.75 + 0.15);
+                    let can_fit_height = next_ground + 1.75 + 0.18 <= next_ceiling;
                     let alt_drop = player_feet - next_ground;
 
-                    let effective_ground = if next_ground <= player_feet + mantle_reach {
+                    let effective_ground = if next_ground <= player_feet + mantle_reach && can_fit_height {
                         self.camera_coords[0] = next_x;
                         self.camera_coords[2] = next_z;
                         if next_ground > player_feet {
@@ -6247,7 +6352,8 @@ impl eframe::App for MultiverseApp {
                         current_ground
                     } else {
                         let ground_x = self.sample_environment_height(next_x, self.camera_coords[2], self.camera_coords[1]);
-                        let can_move_x = ground_x <= player_feet + mantle_reach && (is_on_ground || has_energy || ground_x <= player_feet);
+                        let ceil_x = self.sample_environment_ceiling(next_x, self.camera_coords[2], ground_x + 1.75 + 0.15);
+                        let can_move_x = ground_x <= player_feet + mantle_reach && (ground_x + 1.75 + 0.18 <= ceil_x) && (is_on_ground || has_energy || ground_x <= player_feet);
                         if can_move_x {
                             self.camera_coords[0] = next_x;
                             if ground_x > player_feet {
@@ -6266,7 +6372,8 @@ impl eframe::App for MultiverseApp {
                         }
 
                         let ground_z = self.sample_environment_height(self.camera_coords[0], next_z, self.camera_coords[1]);
-                        let can_move_z = ground_z <= player_feet + mantle_reach && (is_on_ground || has_energy || ground_z <= player_feet);
+                        let ceil_z = self.sample_environment_ceiling(self.camera_coords[0], next_z, ground_z + 1.75 + 0.15);
+                        let can_move_z = ground_z <= player_feet + mantle_reach && (ground_z + 1.75 + 0.18 <= ceil_z) && (is_on_ground || has_energy || ground_z <= player_feet);
                         if can_move_z {
                             self.camera_coords[2] = next_z;
                             if ground_z > player_feet {
@@ -6288,11 +6395,14 @@ impl eframe::App for MultiverseApp {
                     };
 
                     let min_cam_y = effective_ground + 1.75;
+                    let head_y = self.camera_coords[1] + 0.20;
+                    let ceiling = self.sample_environment_ceiling(self.camera_coords[0], self.camera_coords[2], head_y);
+                    let max_cam_y = (ceiling - 0.22).max(min_cam_y);
 
                     // Simulation de pesanteur et propulsion jetpack solaire
                     const GRAVITY: f32 = 14.0;
                     if is_on_ground {
-                        if do_jump && self.solar_charge > 0.01 {
+                        if do_jump && self.solar_charge > 0.01 && self.camera_coords[1] + 0.10 < max_cam_y {
                             self.solar_charge = (self.solar_charge - 0.04).max(0.0);
                             self.camera_velocity[1] = 6.8;
                         } else {
@@ -6300,8 +6410,12 @@ impl eframe::App for MultiverseApp {
                             self.camera_coords[1] = min_cam_y;
                         }
                     } else if is_jetpack_active {
-                        let thrust = 23.0f32;
-                        self.camera_velocity[1] = (self.camera_velocity[1] + thrust * dt).min(8.2);
+                        if self.camera_coords[1] + 0.05 < max_cam_y {
+                            let thrust = 23.0f32;
+                            self.camera_velocity[1] = (self.camera_velocity[1] + thrust * dt).min(8.2);
+                        } else {
+                            self.camera_velocity[1] = 0.0;
+                        }
                         self.solar_charge = (self.solar_charge - dt / 5.2).max(0.0);
                     } else {
                         self.camera_velocity[1] -= GRAVITY * dt;
@@ -6321,6 +6435,11 @@ impl eframe::App for MultiverseApp {
                     if self.camera_coords[1] < min_cam_y {
                         self.camera_coords[1] = min_cam_y;
                         self.camera_velocity[1] = self.camera_velocity[1].max(0.0);
+                    } else if self.camera_coords[1] > max_cam_y {
+                        self.camera_coords[1] = max_cam_y;
+                        if self.camera_velocity[1] > 0.0 {
+                            self.camera_velocity[1] = 0.0;
+                        }
                     }
                 } else {
                     self.camera_velocity = [0.0; 3];
@@ -6358,6 +6477,26 @@ impl eframe::App for MultiverseApp {
                     for dx in -2..=2 {
                         for dz in -2..=2 {
                             self.broadcast_chunk_request([center_chunk_x + dx, center_chunk_z + dz]);
+                        }
+                    }
+                }
+
+                // Confinement cinématique de la caméra dans l'emprise physique du terrain pour éviter le traversée des tranches ou du vide
+                {
+                    let voxel_scale = if is_iso { 0.50f32 } else { TERRAIN_VOXEL_SCALE_PERSPECTIVE };
+                    let cam_margin = 2.8f32;
+                    let bound_min_x = self.voxel_terrain.origin[0] + cam_margin;
+                    let bound_max_x = self.voxel_terrain.origin[0] + (TERRAIN_GRID_X as f32 - 1.0) * voxel_scale - cam_margin;
+                    let bound_min_z = self.voxel_terrain.origin[2] + cam_margin;
+                    let bound_max_z = self.voxel_terrain.origin[2] + (TERRAIN_GRID_Z as f32 - 1.0) * voxel_scale - cam_margin;
+                    if bound_max_x > bound_min_x && bound_max_z > bound_min_z {
+                        if self.camera_coords[0] < bound_min_x || self.camera_coords[0] > bound_max_x {
+                            self.camera_coords[0] = self.camera_coords[0].clamp(bound_min_x, bound_max_x);
+                            self.camera_velocity[0] = 0.0;
+                        }
+                        if self.camera_coords[2] < bound_min_z || self.camera_coords[2] > bound_max_z {
+                            self.camera_coords[2] = self.camera_coords[2].clamp(bound_min_z, bound_max_z);
+                            self.camera_velocity[2] = 0.0;
                         }
                     }
                 }
@@ -6552,7 +6691,7 @@ impl eframe::App for MultiverseApp {
                         Some((r_orig, cam_forward))
                     } else {
                         let aspect = rect.width() / rect.height().max(1.0);
-                        let fov_factor = 30.0f32.to_radians().tan();
+        let fov_factor = (PERSPECTIVE_FOV_Y_DEG * 0.5).to_radians().tan();
                         let tan_x = ndc_x * aspect * fov_factor;
                         let tan_y = ndc_y * fov_factor;
                         let dx = cam_forward[0] + cam_right[0] * tan_x + cam_up[0] * tan_y;
@@ -6566,7 +6705,7 @@ impl eframe::App for MultiverseApp {
                 };
 
                 let terrain_hit = terrain_ray.and_then(|(r_orig, r_dir)| {
-                    self.voxel_terrain.raycast(r_orig, r_dir, 90.0).map(|(hit, norm)| (r_dir, hit, norm))
+                    self.voxel_terrain.raycast(r_orig, r_dir, 140.0).map(|(hit, norm)| (r_dir, hit, norm))
                 });
 
                 // Creusement au clic gauche, empilement au clic droit
@@ -8068,7 +8207,7 @@ fn delete_instance_disk_files(obj_p: &str, mtl_p: &str) {
 
 impl MultiverseApp {
     /// Calcule la hauteur du sol physique en tenant compte du relief et des formes TripoSR
-    pub fn sample_environment_height(&mut self, world_x: f32, world_z: f32, current_cam_y: f32) -> f32 { let mut ground = self.voxel_terrain.sample_height(world_x, world_z);
+    pub fn sample_environment_height(&mut self, world_x: f32, world_z: f32, current_cam_y: f32) -> f32 { let ground = self.voxel_terrain.sample_height(world_x, world_z);
         let player_feet = current_cam_y - 1.75;
         let feet_ref = if self.view_mode == ViewMode::FirstPerson {
             Some(player_feet)
@@ -8079,9 +8218,12 @@ impl MultiverseApp {
 
         for obj in &mut self.placed_scene_objects {
             obj.ensure_collider();
-            if let Some(obj_y) = obj.sample_top_height(world_x, world_z) {
-                // Permet de monter sur l'objet si franchissable ou si le joueur atterrit dessus
-                if obj_y > ground && player_feet >= obj_y - 1.50 {
+            if let Some(obj_y) = obj.sample_floor_height(world_x, world_z, feet_ref) {
+                if feet_ref.is_some() {
+                    if (obj_y - player_feet).abs() < (ground - player_feet).abs() || (obj_y > ground && player_feet >= obj_y - 1.50) {
+                        ground = obj_y;
+                    }
+                } else if obj_y > ground {
                     ground = obj_y;
                 }
             }
@@ -8092,6 +8234,33 @@ impl MultiverseApp {
             }
         }
         ground
+    }
+
+    pub fn sample_environment_ceiling(&mut self, world_x: f32, world_z: f32, head_y: f32) -> f32 {
+        let mut min_ceiling = f32::INFINITY;
+
+        for obj in &mut self.placed_scene_objects {
+            obj.ensure_collider();
+            if let Some(ceil) = obj.sample_ceiling_height(world_x, world_z, head_y) {
+                if ceil < min_ceiling {
+                    min_ceiling = ceil;
+                }
+            }
+        }
+
+        let mut test_y = head_y + 0.05;
+        let max_test = head_y + 4.0;
+        while test_y <= max_test {
+            if self.voxel_terrain.sample_sdf([world_x, test_y, world_z]) <= 0.0 {
+                if test_y < min_ceiling {
+                    min_ceiling = test_y;
+                }
+                break;
+            }
+            test_y += 0.15;
+        }
+
+        min_ceiling
     }
 
     fn gather_assets_for_instances(instances: &[ModelInstance]) -> Vec<crate::model::AssetAttachment> {
