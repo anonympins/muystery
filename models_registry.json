@@ -1,0 +1,24 @@
+{
+  "shared_object": {
+    "creator_id": "b14f6711-b766-4523-838c-a55c092b2632",
+    "created_at": "2026-12-28T15:47:40.775036500Z",
+    "model_name": "shared_object",
+    "title": "Objets shared_object",
+    "fields": [
+      {
+        "id": "label",
+        "label": "Libellé",
+        "field_type": "text",
+        "options": [],
+        "required": false
+      },
+      {
+        "id": "shared_mat",
+        "label": "Objet 3D",
+        "field_type": "shared_mat",
+        "options": [],
+        "required": false
+      }
+    ]
+  }
+}
