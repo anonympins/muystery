@@ -695,6 +695,33 @@ impl TriangleMesh {
     }
 }
 
+/// Vérifie si un fichier ONNX existe et est un binaire valide (et non un pointeur Git LFS texte)
+pub fn is_valid_onnx_file<P: AsRef<Path>>(path: P) -> bool {
+    let p = path.as_ref();
+    if !p.exists() {
+        return false;
+    }
+    match std::fs::metadata(p) {
+        Ok(m) => {
+            // Un pointeur git-lfs fait ~130 octets ; un modèle ONNX dépasse plusieurs mégaoctets
+            if m.len() < 1024 * 10 {
+                return false;
+            }
+            if let Ok(mut f) = std::fs::File::open(p) {
+                use std::io::Read;
+                let mut header = [0u8; 100];
+                if let Ok(n) = f.read(&mut header) {
+                    if &header[..n.min(24)] == b"version https://git-lfs" {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 /// Moteur complet TSR orchestrant la reconstruction 3D
 pub struct TSREngine {
     pub config: TSRConfig,
@@ -759,7 +786,7 @@ impl TSREngine {
             "triposr_triplane.onnx",
         ];
 
-        let onnx_session = if let Some(p) = candidate_paths.iter().find(|p| Path::new(p).exists()) {
+        let onnx_session = if let Some(p) = candidate_paths.iter().find(|p| is_valid_onnx_file(p)) {
             info!(path = %p, "Chargement et optimisation matérielle de la session ONNX pour le triplan");
 
             // 1. Créer ou obtenir l'Environment (une seule fois par processus)
@@ -792,6 +819,10 @@ impl TSREngine {
             onnx_session,
             weights,
         })
+    }
+
+    pub fn has_onnx_session(&self) -> bool {
+        self.onnx_session.is_some()
     }
 
     pub fn generate_triplane_onnx(&self, img_vec: &[f32]) -> Option<Vec<f32>> {

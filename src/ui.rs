@@ -22,6 +22,9 @@ use uuid::Uuid;
 const USERNAME_FILE: &str = "local_username.txt";
 const WORLD_SEED_FILE: &str = "world_seed.txt";
 
+pub const TRIPOSR_MODEL_URL: &str = "https://github.com/anonympins/muystery/raw/refs/heads/main/models/triposr_triplane.onnx";
+pub const TRIPOSR_MODEL_PATH: &str = "models/triposr_triplane.onnx";
+
 pub static WORLD_SEED: AtomicI64 = AtomicI64::new(1337);
 
 pub fn set_world_seed(seed_str: &str) -> i64 {
@@ -2811,6 +2814,11 @@ pub struct MultiverseApp {
     pub pending_triposr_command: Option<serde_json::Value>,
     triposr_receiver: std::sync::mpsc::Receiver<Result<TripoSrResult, String>>,
     triposr_sender: std::sync::mpsc::Sender<Result<TripoSrResult, String>>,
+    pub triposr_model_download_status: Arc<std::sync::Mutex<String>>,
+    pub triposr_model_download_percent: Arc<std::sync::Mutex<Option<f32>>>,
+    pub triposr_model_is_downloading: Arc<std::sync::atomic::AtomicBool>,
+    triposr_model_download_receiver: std::sync::mpsc::Receiver<Result<String, String>>,
+    triposr_model_download_sender: std::sync::mpsc::Sender<Result<String, String>>,
     cached_peers: Vec<PeerInfo>,
     tsr_engine: Option<Arc<crate::tsr::TSREngine>>,
     last_refresh: std::time::Instant,
@@ -2856,6 +2864,7 @@ impl MultiverseApp {
     ) -> Self {
         let (action_sender, action_receiver) = std::sync::mpsc::channel();
         let (triposr_sender, triposr_receiver) = std::sync::mpsc::channel();
+        let (triposr_model_download_sender, triposr_model_download_receiver) = std::sync::mpsc::channel();
         let (image_gen_sender, image_gen_receiver) = std::sync::mpsc::channel();
         let (svg_sender, svg_receiver) = std::sync::mpsc::channel();
         let tsr_engine = crate::tsr::TSREngine::new(Some("model.safetensors"))
@@ -2969,6 +2978,11 @@ impl MultiverseApp {
             pending_triposr_command: None,
             triposr_receiver,
             triposr_sender,
+            triposr_model_download_status: Arc::new(std::sync::Mutex::new(String::new())),
+            triposr_model_download_percent: Arc::new(std::sync::Mutex::new(None)),
+            triposr_model_is_downloading: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            triposr_model_download_receiver,
+            triposr_model_download_sender,
             cached_peers: Vec::new(),
             tsr_engine,
             last_refresh: std::time::Instant::now() - std::time::Duration::from_secs(10),
@@ -3012,6 +3026,165 @@ impl MultiverseApp {
             app.broadcast_username();
         }
         app
+    }
+
+    pub fn reload_tsr_engine(&mut self) {
+        match crate::tsr::TSREngine::new(Some("model.safetensors")) {
+            Ok(eng) => {
+                self.tsr_engine = Some(Arc::new(eng));
+                tracing::info!("Moteur TSR réinitialisé avec la session ONNX locale");
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "Échec du rechargement du moteur TSR");
+            }
+        }
+    }
+
+    pub fn trigger_triposr_model_download(&mut self) {
+        if self.triposr_model_is_downloading.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        self.triposr_model_is_downloading.store(true, std::sync::atomic::Ordering::Relaxed);
+        let client = self.http_client.clone();
+        let status_arc = self.triposr_model_download_status.clone();
+        let percent_arc = self.triposr_model_download_percent.clone();
+        let is_downloading = self.triposr_model_is_downloading.clone();
+        let sender = self.triposr_model_download_sender.clone();
+
+        if let Ok(mut status) = status_arc.lock() {
+            *status = "Démarrage du téléchargement du modèle ONNX...".to_string();
+        }
+        if let Ok(mut pct) = percent_arc.lock() {
+            *pct = Some(0.0);
+        }
+
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+
+            let dest_path = TRIPOSR_MODEL_PATH;
+            let temp_path = format!("{dest_path}.tmp");
+
+            if let Some(parent) = std::path::Path::new(dest_path).parent() {
+                if let Err(e) = tokio::fs::create_dir_all(parent).await {
+                    let err = format!("Impossible de créer le dossier 'models' : {e}");
+                    is_downloading.store(false, std::sync::atomic::Ordering::Relaxed);
+                    let _ = sender.send(Err(err));
+                    return;
+                }
+            }
+
+            let request = client
+                .get(TRIPOSR_MODEL_URL)
+                .header(reqwest::header::USER_AGENT, "muystery-p2p/1.0");
+
+            let mut res = match request.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    let err = format!("Échec de connexion vers GitHub : {e}");
+                    if let Ok(mut status) = status_arc.lock() {
+                        *status = err.clone();
+                    }
+                    is_downloading.store(false, std::sync::atomic::Ordering::Relaxed);
+                    let _ = sender.send(Err(err));
+                    return;
+                }
+            };
+
+            if !res.status().is_success() {
+                let err = format!("Erreur HTTP {} reçue de GitHub", res.status());
+                if let Ok(mut status) = status_arc.lock() {
+                    *status = err.clone();
+                }
+                is_downloading.store(false, std::sync::atomic::Ordering::Relaxed);
+                let _ = sender.send(Err(err));
+                return;
+            }
+
+            let total_bytes = res.content_length().unwrap_or(0);
+            let mut downloaded_bytes: u64 = 0;
+
+            let mut file = match tokio::fs::File::create(&temp_path).await {
+                Ok(f) => f,
+                Err(e) => {
+                    let err = format!("Impossible de créer le fichier temporaire '{temp_path}' : {e}");
+                    is_downloading.store(false, std::sync::atomic::Ordering::Relaxed);
+                    let _ = sender.send(Err(err));
+                    return;
+                }
+            };
+
+            let mut last_update = std::time::Instant::now();
+            loop {
+                match res.chunk().await {
+                    Ok(Some(chunk)) => {
+                        if let Err(e) = file.write_all(&chunk).await {
+                            let err = format!("Erreur d'écriture sur le disque : {e}");
+                            is_downloading.store(false, std::sync::atomic::Ordering::Relaxed);
+                            let _ = tokio::fs::remove_file(&temp_path).await;
+                            let _ = sender.send(Err(err));
+                            return;
+                        }
+                        downloaded_bytes += chunk.len() as u64;
+
+                        if last_update.elapsed().as_millis() > 150 {
+                            let progress = if total_bytes > 0 {
+                                (downloaded_bytes as f32 / total_bytes as f32).clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            if let Ok(mut pct) = percent_arc.lock() {
+                                *pct = Some(progress);
+                            }
+                            if let Ok(mut status) = status_arc.lock() {
+                                let dl_mb = downloaded_bytes as f64 / (1024.0 * 1024.0);
+                                if total_bytes > 0 {
+                                    let tot_mb = total_bytes as f64 / (1024.0 * 1024.0);
+                                    let pct_val = progress * 100.0;
+                                    *status = format!("{pct_val:.1}% ({dl_mb:.1}/{tot_mb:.1} Mo)");
+                                } else {
+                                    *status = format!("{dl_mb:.1} Mo téléchargés");
+                                }
+                            }
+                            last_update = std::time::Instant::now();
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        let err = format!("Interruption du téléchargement du flux : {e}");
+                        is_downloading.store(false, std::sync::atomic::Ordering::Relaxed);
+                        let _ = tokio::fs::remove_file(&temp_path).await;
+                        let _ = sender.send(Err(err));
+                        return;
+                    }
+                }
+            }
+
+            if let Err(e) = file.flush().await {
+                let err = format!("Échec de synchronisation du fichier : {e}");
+                is_downloading.store(false, std::sync::atomic::Ordering::Relaxed);
+                let _ = tokio::fs::remove_file(&temp_path).await;
+                let _ = sender.send(Err(err));
+                return;
+            }
+            drop(file);
+
+            if let Err(e) = tokio::fs::rename(&temp_path, dest_path).await {
+                let err = format!("Échec du renommage vers '{dest_path}' : {e}");
+                is_downloading.store(false, std::sync::atomic::Ordering::Relaxed);
+                let _ = sender.send(Err(err));
+                return;
+            }
+
+            is_downloading.store(false, std::sync::atomic::Ordering::Relaxed);
+            if let Ok(mut pct) = percent_arc.lock() {
+                *pct = Some(1.0);
+            }
+            if let Ok(mut status) = status_arc.lock() {
+                *status = "Modèle ONNX TripoSR téléchargé et prêt".to_string();
+            }
+
+            let _ = sender.send(Ok("Modèle ONNX TripoSR téléchargé avec succès".to_string()));
+        });
     }
 
     pub fn switch_world_seed(&mut self, new_seed: &str) {
@@ -4005,6 +4178,11 @@ impl MultiverseApp {
                     fields,
                 });
             }
+            "download_triposr_model" => {
+                self.trigger_triposr_model_download();
+                self.active_rail_tab = Some(RailDrawerTab::Generation);
+                self.llm_status = "Téléchargement du modèle ONNX TripoSR initié".to_string();
+            }
             "rig_object" => {
                 let target_obj = cmd.get("object_id").and_then(|v| v.as_str()).unwrap_or("");
                 let m_name = cmd.get("model_name").and_then(|v| v.as_str()).unwrap_or("");
@@ -4952,6 +5130,21 @@ impl eframe::App for MultiverseApp {
                 }
             }
 
+        // Réception du statut de téléchargement du modèle ONNX TripoSR
+        while let Ok(res) = self.triposr_model_download_receiver.try_recv() {
+            match res {
+                Ok(msg) => {
+                    self.add_log_message(msg.clone());
+                    self.llm_status = msg;
+                    self.reload_tsr_engine();
+                }
+                Err(err) => {
+                    self.add_log_message(format!("Erreur lors du téléchargement du modèle TripoSR : {err}"));
+                    self.llm_status = err;
+                }
+            }
+        }
+
         // Réception des résultats Stable Diffusion
         while let Ok(res) = self.image_gen_receiver.try_recv() {
             self.image_gen_is_running = false;
@@ -5642,6 +5835,56 @@ impl eframe::App for MultiverseApp {
                                     ui.heading("Extraction 3D TripoSR");
                                     ui.add_space(4.0);
 
+                                    let onnx_present = crate::tsr::is_valid_onnx_file(TRIPOSR_MODEL_PATH);
+                                    let is_downloading = self.triposr_model_is_downloading.load(std::sync::atomic::Ordering::Relaxed);
+                                    let download_status = self.triposr_model_download_status.lock().map(|s| s.clone()).unwrap_or_default();
+                                    let download_pct = self.triposr_model_download_percent.lock().map(|p| *p).unwrap_or(None);
+
+                                    ui.group(|ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(egui::RichText::new("Modèle ONNX (triposr_triplane.onnx)").strong().color(egui::Color32::from_rgb(222, 227, 231)));
+                                            if onnx_present && !is_downloading {
+                                                ui.small(egui::RichText::new("● Installé").color(egui::Color32::from_rgb(63, 229, 108)));
+                                            } else if is_downloading {
+                                                ui.small(egui::RichText::new("◌ En cours").color(egui::Color32::from_rgb(73, 215, 244)));
+                                                ui.spinner();
+                                            } else {
+                                                ui.small(egui::RichText::new("○ Non installé").color(egui::Color32::from_rgb(255, 179, 0)));
+                                            }
+                                        });
+
+                                        if is_downloading || download_pct.is_some() {
+                                            let progress = download_pct.unwrap_or(0.0).clamp(0.0, 1.0);
+                                            let bar_text = if !download_status.is_empty() {
+                                                download_status.clone()
+                                            } else {
+                                                format!("{:.1}%", progress * 100.0)
+                                            };
+                                            let pbar = egui::ProgressBar::new(progress)
+                                                .text(bar_text)
+                                                .fill(egui::Color32::from_rgb(73, 215, 244))
+                                                .animate(is_downloading);
+                                            ui.add(pbar);
+                                        } else if !onnx_present {
+                                            ui.small(egui::RichText::new("Le modèle neuronal ONNX de reconstruction 3D est absent du stockage local.")
+                                                .color(egui::Color32::from_rgb(187, 203, 184)));
+                                        }
+
+                                        ui.horizontal(|ui| {
+                                            let btn_label = if is_downloading {
+                                                "Téléchargement en cours..."
+                                            } else if onnx_present {
+                                                "Mettre à jour le modèle ONNX"
+                                            } else {
+                                                "Télécharger le modèle ONNX"
+                                            };
+                                            if ui.add_enabled(!is_downloading, egui::Button::new(btn_label)).clicked() {
+                                                self.trigger_triposr_model_download();
+                                            }
+                                        });
+                                    });
+                                    ui.add_space(6.0);
+
                                     ui.label("Serveur HTTP (optionnel) :");
                                     ui.text_edit_singleline(&mut self.triposr_server_url);
 
@@ -6100,6 +6343,7 @@ impl eframe::App for MultiverseApp {
                     || (self.target_camera_pitch - self.camera_pitch).abs() > 1e-4
                     || scene_resp.dragged()
                     || self.voxel_terrain.is_generating.load(std::sync::atomic::Ordering::Relaxed)
+                    || self.triposr_model_is_downloading.load(std::sync::atomic::Ordering::Relaxed)
                 {
                     ctx.request_repaint();
                 }

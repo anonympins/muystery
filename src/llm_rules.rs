@@ -18,6 +18,7 @@ Consignes :
        {"type": "transform_object", "object_id": "uuid_de_l_objet", "position": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0], "scale": [1.0, 1.0, 1.0]},
        {"type": "align_objects", "object_ids": ["uuid_de_l_objet"], "snap_to_grid": true, "grid_step": 1.0},
        {"type": "triposr_generate", "model_name": "nom_du_modele", "image_path": "objects/obj_sample/vector.svg", "output_dir": "objects/obj_sample", "object_label": "Libellé de l'objet", "resolution": 128, "iso_value": 25.0},
+       {"type": "download_triposr_model"},
        {"type": "rig_object", "object_id": "uuid_ou_id_asset", "model_name": "nom_du_modele", "skeleton_type": "humanoid|creature|generic", "animation": "idle|walk|none"},
        {"type": "create_object", "model_name": "nom_du_modele", "image_path": "objects/obj_sample/vector.svg", "output_dir": "objects/obj_sample", "object_label": "Libellé de l'objet", "resolution": 128, "iso_value": 25.0, "data": {"identifiant_champ": "valeur"}},
         {"type": "datamodel_form", "model_name": "nom_du_modele", "title": "Titre du formulaire", "fields": [{"id": "identifiant", "label": "Libellé", "field_type": "text|number|select|3d_object", "options": ["Option 1", "Option 2"], "required": true}]},
@@ -41,6 +42,7 @@ Consignes :
     c. Renseigne "model_name" (issu de "available_models" ou "shared_object" par défaut), "object_label", et des paramètres optionnels "resolution" (ex: 96 ou 128) et "iso_value" (ex: 0.0). Chaque objet extrait réside dans son propre dossier unique contenant son maillage OBJ et son matériau MTL. Tout maillage généré par TripoSR reçoit automatiquement un collider physique calculé à partir de la géométrie du maillage initial (sommets et faces exacts) pour assurer la collision et la marche au sol.
 4. ter. Pour toute demande de création, génération, modélisation ou dessin d'un objet, personnage, créature, élément ou entité visuelle (ex: "crée un lutin de noel", "fais une épée", "dessine un arbre", "génère un vaisseau") :
 4. quater. Pour toute demande de rigging, d'armature, d'ajout d'os (bones), de squelette ou d'animation sur un objet ou maillage 3D : émets la commande "rig_object" avec "object_id" ou "model_name", "skeleton_type" (humanoid, creature ou generic) et l'animation souhaitée ("animation").
+4. quinquies. Pour toute demande de téléchargement, installation ou mise à jour du modèle ONNX TripoSR (triposr_triplane.onnx), émets la commande "download_triposr_model".
     a. Il s'agit systématiquement d'une création d'asset visuel et 3D, et EN AUCUN CAS d'un formulaire ou type de données ("datamodel_form").
     b. Vérifie la valeur du booléen "has_deepseek_api_key" transmise dans le contexte.
     c. Si "has_deepseek_api_key" est faux (false) : le jeton API DeepSeek est collecté directement par l'interface dès l'ouverture de la fenêtre. Émets uniquement une commande "narrate" invitant l'utilisateur à renseigner son jeton dans le champ prévu en tête de la fenêtre de l'interface, sans émettre de commande "datamodel_form" ni de commande dédiée de clé, et n'émets aucune commande de génération avant l'obtention de cette clé.
