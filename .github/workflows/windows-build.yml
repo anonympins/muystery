@@ -28,6 +28,9 @@ jobs:
       - name: Installation de la chaîne Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Configuration de l'environnement MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+
       - name: Mise en cache des dépendances Cargo
         uses: Swatinem/rust-cache@v2
 
