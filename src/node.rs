@@ -1,6 +1,7 @@
 use crate::model::{
-    DirectMessage, DisconnectRequest, HandshakeRequest, HandshakeResponse, MultiverseTrace, NetworkStats,
-    OutgoingMessageRequest, PeerInfo, PeerReputation, PingRequest, MessagePriority,
+    compute_protocol_state_hash, solve_handshake_pow, verify_handshake_pow, DirectMessage,
+    DisconnectRequest, HandshakeRequest, HandshakeResponse, MessagePriority, MultiverseTrace,
+    NetworkStats, OutgoingMessageRequest, PeerInfo, PeerReputation, PingRequest,
 };
 use axum::{
     extract::State,
@@ -272,6 +273,38 @@ async fn handle_handshake(
     Json(payload): Json<HandshakeRequest>,
 ) -> (StatusCode, Json<HandshakeResponse>) {
     let normalized_endpoint = payload.endpoint.trim_end_matches('/').to_string();
+    if payload.id == state.id || is_self_endpoint(&state.self_endpoint, &normalized_endpoint) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(HandshakeResponse {
+                id: state.id,
+                accepted: false,
+                known_peers: vec![],
+                username: None,
+                auth_token: None,
+                nonce: 0,
+                genesis_hash: [0u8; 32],
+            }),
+        );
+    }
+
+    // Vérification mathématique stricte de la preuve de travail et du protocole
+    if !verify_handshake_pow(&payload.id, &normalized_endpoint, payload.nonce, payload.genesis_hash) {
+        warn!(peer_id = %payload.id, endpoint = %normalized_endpoint, "Poignée de main rejetée : preuve mathématique invalide ou protocole incompatible");
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(HandshakeResponse {
+                id: state.id,
+                accepted: false,
+                known_peers: vec![],
+                username: None,
+                auth_token: None,
+                nonce: 0,
+                genesis_hash: [0u8; 32],
+            }),
+        );
+    }
+
     let session_token = Uuid::new_v4().to_string();
     let local_user = std::fs::read_to_string("local_username.txt")
         .ok()
@@ -315,12 +348,16 @@ async fn handle_handshake(
                     known_peers: redirect_endpoints,
                     username: None,
                     auth_token: None,
+                    nonce: 0,
+                    genesis_hash: [0u8; 32],
                 }),
             );
         }
     }
 
     let entry = peers.entry(payload.id).or_insert_with(|| PeerInfo {
+        incoming_sequence: 0,
+        incoming_state_hash: payload.genesis_hash,
         id: payload.id,
         endpoint: normalized_endpoint.clone(),
         reputation: PeerReputation {
@@ -336,6 +373,8 @@ async fn handle_handshake(
             first_contact: Utc::now(),
             ..Default::default()
         },
+        outgoing_sequence: 0,
+        outgoing_state_hash: [0u8; 32],
     });
 
     entry.endpoint = normalized_endpoint;
@@ -346,6 +385,8 @@ async fn handle_handshake(
         entry.outgoing_token = payload.auth_token;
     }
     entry.incoming_token = Some(session_token.clone());
+    entry.incoming_sequence = 0;
+    entry.incoming_state_hash = payload.genesis_hash;
     if entry.reputation.suspicion >= MAX_SUSPICION_THRESHOLD {
         warn!(peer_id = %payload.id, "Négociation refusée : pair suspect");
         return (
@@ -356,6 +397,8 @@ async fn handle_handshake(
                 known_peers: vec![],
                 username: None,
                 auth_token: None,
+                nonce: 0,
+                genesis_hash: [0u8; 32],
             }),
         );
     }
@@ -364,6 +407,9 @@ async fn handle_handshake(
     entry.reputation.last_seen = Utc::now();
     let current_trust = entry.reputation.trust;
 
+    let (resp_nonce, resp_genesis_hash) = solve_handshake_pow(&state.id, &state.self_endpoint);
+    entry.outgoing_sequence = 0;
+    entry.outgoing_state_hash = resp_genesis_hash;
     let known_endpoints: Vec<String> = peers
         .values()
         .filter(|p| {
@@ -385,6 +431,8 @@ async fn handle_handshake(
             known_peers: known_endpoints,
             username: local_user,
             auth_token: Some(session_token),
+            nonce: resp_nonce,
+            genesis_hash: resp_genesis_hash,
         }),
     )
 }
@@ -428,6 +476,7 @@ async fn handle_ping(State(state): State<NodeState>, Json(payload): Json<PingReq
         }
         if peer.incoming_token.is_some() && peer.incoming_token != payload.auth_token {
             warn!(peer_id = %payload.id, "Ping rejeté : jeton d'authentification invalide");
+            peer.reputation.suspicion += SUSPICION_INCREMENT;
             return StatusCode::UNAUTHORIZED;
         }
         peer.reputation.last_seen = Utc::now();
@@ -472,9 +521,44 @@ async fn handle_message(
         }
         if peer.incoming_token.is_some() && peer.incoming_token != msg.auth_token {
             warn!(sender_id = %msg.sender_id, "Message rejeté : jeton d'authentification invalide");
+            peer.reputation.suspicion += SUSPICION_INCREMENT;
+            return StatusCode::UNAUTHORIZED;
+        }
+
+        // Vérification mathématique de la transition d'état et de la séquence
+        let expected_sequence = peer.incoming_sequence + 1;
+        if msg.sequence != expected_sequence {
+            warn!(
+                sender_id = %msg.sender_id,
+                received_seq = msg.sequence,
+                expected_seq = expected_sequence,
+                "Violation de transition d'état : séquence discontinue"
+            );
+            peer.reputation.suspicion += SUSPICION_INCREMENT * 1.5;
+            return StatusCode::FORBIDDEN;
+        }
+
+        let content_str = serde_json::to_string(&msg.content).unwrap_or_default();
+        let expected_hash = compute_protocol_state_hash(
+            &peer.incoming_state_hash,
+            &msg.sender_id,
+            msg.sequence,
+            &msg.channel,
+            &content_str,
+        );
+
+        if msg.state_proof != expected_hash {
+            warn!(
+                sender_id = %msg.sender_id,
+                sequence = msg.sequence,
+                "Violation de transition d'état : preuve cryptographique invalide"
+            );
+            peer.reputation.suspicion += SUSPICION_INCREMENT * 2.0;
             return StatusCode::UNAUTHORIZED;
         }
         peer.reputation.trust += TRUST_INCREMENT;
+        peer.incoming_sequence = msg.sequence;
+        peer.incoming_state_hash = msg.state_proof;
         if msg.channel == "identity_sync" {
             if let Some(uname) = msg.content.get("username").and_then(|v| v.as_str()) {
                 peer.username = Some(uname.to_string());
@@ -538,35 +622,48 @@ async fn handle_broadcast(
         MessagePriority::Normal => 3,
         MessagePriority::High | MessagePriority::Critical => MAX_GOSSIP_FANOUT,
     };
-    let peers_snapshot: Vec<(Uuid, String, Option<String>)> = {
-        let peers = state.peers.read().await;
+    let messages_to_dispatch: Vec<(Uuid, String, DirectMessage)> = {
+        let mut peers = state.peers.write().await;
+        let my_id = state.id;
+        let ch = payload.channel.clone();
+        let content = payload.content.clone();
+        let content_str = serde_json::to_string(&content).unwrap_or_default();
+
         peers
-            .iter()
+            .iter_mut()
             .filter(|(_, p)| p.reputation.suspicion < MAX_SUSPICION_THRESHOLD)
             .take(fanout)
-            .map(|(id, p)| (*id, p.endpoint.clone(), p.outgoing_token.clone()))
+            .map(|(id, p)| {
+                p.outgoing_sequence += 1;
+                p.outgoing_state_hash = compute_protocol_state_hash(
+                    &p.outgoing_state_hash,
+                    &my_id,
+                    p.outgoing_sequence,
+                    &ch,
+                    &content_str,
+                );
+                let msg = DirectMessage {
+                    id: Uuid::new_v4(),
+                    sender_id: my_id,
+                    channel: ch.clone(),
+                    content: content.clone(),
+                    timestamp: Utc::now(),
+                    auth_token: p.outgoing_token.clone(),
+                    priority: payload.priority,
+                    sequence: p.outgoing_sequence,
+                    state_proof: p.outgoing_state_hash,
+                };
+                (*id, p.endpoint.clone(), msg)
+            })
             .collect()
     };
 
-    let total = peers_snapshot.len();
+    let total = messages_to_dispatch.len();
     let client = state.http_client.clone();
-    let my_id = state.id;
-    let content = payload.content;
-    let channel = payload.channel;
 
-    let results = stream::iter(peers_snapshot)
-        .map(|(id, endpoint, token)| {
+    let results = stream::iter(messages_to_dispatch)
+        .map(|(id, endpoint, msg)| {
             let client = client.clone();
-            let ch = channel.clone();
-            let msg = DirectMessage {
-                id: Uuid::new_v4(),
-                sender_id: my_id,
-                channel: ch,
-                content: content.clone(),
-                timestamp: Utc::now(),
-                auth_token: token,
-                priority: payload.priority,
-            };
             async move {
                 let url = format!("{}/message", endpoint);
                 match client.post(&url).json(&msg).send().await {
@@ -886,6 +983,7 @@ fn connect_to_peer(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     let outgoing_secret = Uuid::new_v4().to_string();
+    let (my_nonce, my_genesis_hash) = solve_handshake_pow(&state.id, &state.self_endpoint);
     let handshake_url = format!("{}/handshake", normalized_target);
     let req = HandshakeRequest {
         id: state.id,
@@ -893,17 +991,26 @@ fn connect_to_peer(
         username: local_user,
         auth_token: Some(outgoing_secret.clone()),
         priority: MessagePriority::Critical,
+        nonce: my_nonce,
+        genesis_hash: my_genesis_hash,
     };
 
     match state.http_client.post(&handshake_url).json(&req).send().await {
         Ok(res) if res.status().is_success() => {
             if let Ok(body) = res.json::<HandshakeResponse>().await {
                 if body.accepted {
+                    if !verify_handshake_pow(&body.id, &normalized_target, body.nonce, body.genesis_hash) {
+                        warn!(remote_peer_id = %body.id, "Réponse de poignée de main rejetée : preuve mathématique invalide");
+                        return;
+                    }
+
                     let peers_to_discover: Vec<String> = {
                         let mut peers = state.peers.write().await;
                         peers.insert(
                             body.id,
                             PeerInfo {
+                                incoming_sequence: 0,
+                                incoming_state_hash: body.genesis_hash,
                                 id: body.id,
                                 endpoint: normalized_target.to_string(),
                                 reputation: PeerReputation {
@@ -919,6 +1026,8 @@ fn connect_to_peer(
                                     first_contact: Utc::now(),
                                     ..Default::default()
                                 },
+                                outgoing_sequence: 0,
+                                outgoing_state_hash: my_genesis_hash,
                             },
                         );
 

@@ -5,8 +5,10 @@ use crate::llm::{
 };
 use crate::llm_rules::RULE_INSTANCE_INJECTION;
 use crate::model::{
-    DirectMessage, DynamicModelDef, FormFieldDef, ModelInstance, ModelSyncPayload, PeerInfo, ResourceBundle,
+    compute_protocol_state_hash, compute_sha256, DirectMessage, DynamicModelDef, FormFieldDef,
+    MessagePriority, ModelInstance, ModelSyncPayload, PeerInfo, ResourceBundle,
 };
+
 use crate::node::MAX_SUSPICION_THRESHOLD;
 use eframe::egui;
 use eframe::egui_wgpu::wgpu;
@@ -130,86 +132,6 @@ pub struct VerifiedActionProof {
     pub state_hash: [u8; 32],
 }
 
-/// Hachage SHA-256 standard (FIPS 180-4) déterministe et autonome
-pub fn compute_sha256(data: &[u8]) -> [u8; 32] {
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-    ];
-    let k: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-    ];
-
-    let bit_len = (data.len() as u64) * 8;
-    let mut padded = data.to_vec();
-    padded.push(0x80);
-    while (padded.len() + 8) % 64 != 0 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-
-    for chunk in padded.chunks_exact(64) {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes(chunk[i * 4..(i + 1) * 4].try_into().unwrap());
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
-        }
-
-        let mut a = h[0];
-        let mut b = h[1];
-        let mut c = h[2];
-        let mut d = h[3];
-        let mut e = h[4];
-        let mut f = h[5];
-        let mut g = h[6];
-        let mut h_val = h[7];
-
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = h_val.wrapping_add(s1).wrapping_add(ch).wrapping_add(k[i]).wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            h_val = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(h_val);
-    }
-
-    let mut out = [0u8; 32];
-    for (i, val) in h.iter().enumerate() {
-        out[i * 4..(i + 1) * 4].copy_from_slice(&val.to_be_bytes());
-    }
-    out
-}
-
 fn compute_next_action_hash(
     prev_hash: &[u8; 32],
     actor_id: &Uuid,
@@ -232,6 +154,16 @@ fn compute_next_action_hash(
     }
     data.push(op_byte);
     compute_sha256(&data)
+}
+
+/// Vérifie si deux coordonnées spatiales 3D appartiennent à des chunks contigus
+#[inline]
+pub fn are_chunks_neighbors(pos_a: [f32; 3], pos_b: [f32; 3]) -> bool {
+    let chunk_a_x = (pos_a[0] / TERRAIN_CHUNK_WORLD_SIZE).floor() as i32;
+    let chunk_a_z = (pos_a[2] / TERRAIN_CHUNK_WORLD_SIZE).floor() as i32;
+    let chunk_b_x = (pos_b[0] / TERRAIN_CHUNK_WORLD_SIZE).floor() as i32;
+    let chunk_b_z = (pos_b[2] / TERRAIN_CHUNK_WORLD_SIZE).floor() as i32;
+    (chunk_a_x - chunk_b_x).abs() <= 1 && (chunk_a_z - chunk_b_z).abs() <= 1
 }
 
 /// Coffre-fort mathématique validant la contiguïté spatiale, la cinématique et la chaîne d'état
@@ -299,15 +231,7 @@ impl SpatialActionVault {
             return Err("Action hors de portée spatiale de l'utilisateur");
         }
 
-        let player_chunk = [
-            (player_pos[0] / TERRAIN_CHUNK_WORLD_SIZE).floor() as i32,
-            (player_pos[2] / TERRAIN_CHUNK_WORLD_SIZE).floor() as i32,
-        ];
-        let target_chunk = [
-            (target_pos[0] / TERRAIN_CHUNK_WORLD_SIZE).floor() as i32,
-            (target_pos[2] / TERRAIN_CHUNK_WORLD_SIZE).floor() as i32,
-        ];
-        if (player_chunk[0] - target_chunk[0]).abs() > 1 || (player_chunk[1] - target_chunk[1]).abs() > 1 {
+        if !are_chunks_neighbors(player_pos, target_pos) {
             return Err("Action géologique hors du voisinage immédiat du personnage");
         }
 
@@ -374,15 +298,7 @@ impl SpatialActionVault {
             return Err("Action géologique hors de portée euclidienne");
         }
 
-        let actor_chunk = [
-            (proof.actor_pos[0] / TERRAIN_CHUNK_WORLD_SIZE).floor() as i32,
-            (proof.actor_pos[2] / TERRAIN_CHUNK_WORLD_SIZE).floor() as i32,
-        ];
-        let target_chunk = [
-            (target_pos[0] / TERRAIN_CHUNK_WORLD_SIZE).floor() as i32,
-            (target_pos[2] / TERRAIN_CHUNK_WORLD_SIZE).floor() as i32,
-        ];
-        if (actor_chunk[0] - target_chunk[0]).abs() > 1 || (actor_chunk[1] - target_chunk[1]).abs() > 1 {
+        if !are_chunks_neighbors(proof.actor_pos, target_pos) {
             return Err("Action géologique du pair hors du voisinage immédiat de sa position");
         }
 
@@ -671,42 +587,347 @@ const SPIRITUAL_INVENTORY_FILE: &str = "spiritual_inventory.json";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum RareEssenceKind {
+    // Éléments telluriques classiques
     Celestial,
     Amber,
     Amethyst,
     Emerald,
     Ignis,
+    // Quartz & calcédoines
+    Ametrine,
+    Citrine,
+    RoseQuartz,
+    SmokyQuartz,
+    Agate,
+    Aventurine,
+    Chalcedony,
+    Chrysoprase,
+    Carnelian,
+    Jasper,
+    TigerEye,
+    Onyx,
+    // Bleues & vertes
+    Aquamarine,
+    Amazonite,
+    Apatite,
+    Chrysocolla,
+    Iolite,
+    Larimar,
+    Peridot,
+    Prehnite,
+    Sodalite,
+    Tanzanite,
+    Turquoise,
+    // Roses, rouges & violettes
+    Garnet,
+    Kunzite,
+    Morganite,
+    Rhodochrosite,
+    Rhodonite,
+    Spinel,
+    Tourmaline,
+    // Éclat, reflets & contrastes
+    Alexandrite,
+    Labradorite,
+    LapisLazuli,
+    Malachite,
+    Obsidian,
+    Opal,
+    Moonstone,
+    Sunstone,
+    Topaz,
+    Zircon,
+    // Matières organiques
+    Coral,
+    MotherOfPearl,
+    Pearl,
 }
 
 impl RareEssenceKind {
     pub fn display_name(&self) -> &'static str {
         match self {
             RareEssenceKind::Celestial => "Essence céleste",
-            RareEssenceKind::Amber => "Essence ambrée",
-            RareEssenceKind::Amethyst => "Essence d'améthyste",
-            RareEssenceKind::Emerald => "Essence d'émeraude",
+            RareEssenceKind::Amber => "Ambre",
+            RareEssenceKind::Amethyst => "Améthyste",
+            RareEssenceKind::Emerald => "Émeraude",
             RareEssenceKind::Ignis => "Essence ignée",
+            RareEssenceKind::Ametrine => "Amétrine",
+            RareEssenceKind::Citrine => "Citrine",
+            RareEssenceKind::RoseQuartz => "Quartz rose",
+            RareEssenceKind::SmokyQuartz => "Quartz fumé",
+            RareEssenceKind::Agate => "Agate",
+            RareEssenceKind::Aventurine => "Aventurine",
+            RareEssenceKind::Chalcedony => "Calcédoine",
+            RareEssenceKind::Chrysoprase => "Chrysoprase",
+            RareEssenceKind::Carnelian => "Cornaline",
+            RareEssenceKind::Jasper => "Jaspe",
+            RareEssenceKind::TigerEye => "Œil-de-tigre",
+            RareEssenceKind::Onyx => "Onyx",
+            RareEssenceKind::Aquamarine => "Aigue-marine",
+            RareEssenceKind::Amazonite => "Amazonite",
+            RareEssenceKind::Apatite => "Apatite",
+            RareEssenceKind::Chrysocolla => "Chrysocolle",
+            RareEssenceKind::Iolite => "Iolite (cordiérite)",
+            RareEssenceKind::Larimar => "Larimar",
+            RareEssenceKind::Peridot => "Péridot",
+            RareEssenceKind::Prehnite => "Prehnite",
+            RareEssenceKind::Sodalite => "Sodalite",
+            RareEssenceKind::Tanzanite => "Tanzanite",
+            RareEssenceKind::Turquoise => "Turquoise",
+            RareEssenceKind::Garnet => "Grenat",
+            RareEssenceKind::Kunzite => "Kunzite",
+            RareEssenceKind::Morganite => "Morganite",
+            RareEssenceKind::Rhodochrosite => "Rhodochrosite",
+            RareEssenceKind::Rhodonite => "Rhodonite",
+            RareEssenceKind::Spinel => "Spinelle",
+            RareEssenceKind::Tourmaline => "Tourmaline",
+            RareEssenceKind::Alexandrite => "Alexandrite",
+            RareEssenceKind::Labradorite => "Labradorite",
+            RareEssenceKind::LapisLazuli => "Lapis-lazuli",
+            RareEssenceKind::Malachite => "Malachite",
+            RareEssenceKind::Obsidian => "Obsidienne",
+            RareEssenceKind::Opal => "Opale",
+            RareEssenceKind::Moonstone => "Pierre de lune",
+            RareEssenceKind::Sunstone => "Pierre de soleil",
+            RareEssenceKind::Topaz => "Topaze",
+            RareEssenceKind::Zircon => "Zircon",
+            RareEssenceKind::Coral => "Corail",
+            RareEssenceKind::MotherOfPearl => "Nacre",
+            RareEssenceKind::Pearl => "Perle",
+        }
+    }
+
+    pub fn family_name(&self) -> &'static str {
+        match self {
+            RareEssenceKind::Celestial | RareEssenceKind::Ignis => "Forces telluriques & astrales",
+            RareEssenceKind::Amethyst
+            | RareEssenceKind::Ametrine
+            | RareEssenceKind::Citrine
+            | RareEssenceKind::RoseQuartz
+            | RareEssenceKind::SmokyQuartz
+            | RareEssenceKind::Agate
+            | RareEssenceKind::Aventurine
+            | RareEssenceKind::Chalcedony
+            | RareEssenceKind::Chrysoprase
+            | RareEssenceKind::Carnelian
+            | RareEssenceKind::Jasper
+            | RareEssenceKind::TigerEye
+            | RareEssenceKind::Onyx => "Quartz & calcédoines",
+            RareEssenceKind::Aquamarine
+            | RareEssenceKind::Amazonite
+            | RareEssenceKind::Apatite
+            | RareEssenceKind::Chrysocolla
+            | RareEssenceKind::Iolite
+            | RareEssenceKind::Larimar
+            | RareEssenceKind::Peridot
+            | RareEssenceKind::Prehnite
+            | RareEssenceKind::Sodalite
+            | RareEssenceKind::Tanzanite
+            | RareEssenceKind::Turquoise
+            | RareEssenceKind::Emerald => "Pierres bleues & vertes",
+            RareEssenceKind::Garnet
+            | RareEssenceKind::Kunzite
+            | RareEssenceKind::Morganite
+            | RareEssenceKind::Rhodochrosite
+            | RareEssenceKind::Rhodonite
+            | RareEssenceKind::Spinel
+            | RareEssenceKind::Tourmaline => "Pierres roses, rouges & violettes",
+            RareEssenceKind::Alexandrite
+            | RareEssenceKind::Labradorite
+            | RareEssenceKind::LapisLazuli
+            | RareEssenceKind::Malachite
+            | RareEssenceKind::Obsidian
+            | RareEssenceKind::Opal
+            | RareEssenceKind::Moonstone
+            | RareEssenceKind::Sunstone
+            | RareEssenceKind::Topaz
+            | RareEssenceKind::Zircon => "Éclat, reflets & contrastes",
+            RareEssenceKind::Amber
+            | RareEssenceKind::Coral
+            | RareEssenceKind::MotherOfPearl
+            | RareEssenceKind::Pearl => "Matières organiques gemmologiques",
+        }
+    }
+
+    pub fn orb_yield(&self) -> usize {
+        match self {
+            RareEssenceKind::Celestial | RareEssenceKind::Ignis => 2,
+            RareEssenceKind::Alexandrite
+            | RareEssenceKind::Tanzanite
+            | RareEssenceKind::Spinel
+            | RareEssenceKind::Larimar
+            | RareEssenceKind::Opal => 6,
+            RareEssenceKind::Emerald
+            | RareEssenceKind::Tourmaline
+            | RareEssenceKind::LapisLazuli
+            | RareEssenceKind::Topaz
+            | RareEssenceKind::Aquamarine => 5,
+            _ => 4,
         }
     }
 
     pub fn description(&self) -> &'static str {
         match self {
             RareEssenceKind::Celestial => "Vibration éthérée des hauteurs astrales imprégnée dans la roche",
-            RareEssenceKind::Amber => "Résine fossilisée et sève minérale conductrice de mémoire",
-            RareEssenceKind::Amethyst => "Cristallisation résonnante du vide et des flux de données",
+            RareEssenceKind::Amber => "Résine d'arbres préhistoriques fossilisée et chargée d'histoire",
+            RareEssenceKind::Amethyst => "Quartz violet cristallisé sous irradiation tellurique naturelle",
             RareEssenceKind::Emerald => "Énergie tellurique vitale issue des premières couches fertiles",
             RareEssenceKind::Ignis => "Fragment incandescent conservant la chaleur primordiale du noyau",
+            RareEssenceKind::Ametrine => "Symbiose rare d'améthyste violette et de citrine solaire",
+            RareEssenceKind::Citrine => "Variété dorée de quartz chauffée naturellement par le socle rocheux",
+            RareEssenceKind::RoseQuartz => "Cristallisation translucide aux délicates teintes rosées",
+            RareEssenceKind::SmokyQuartz => "Quartz teinté par la radioactivité naturelle des granites",
+            RareEssenceKind::Agate => "Calcédoine rubanée aux strates concentriques microcristallines",
+            RareEssenceKind::Aventurine => "Quartz scintillant constellé d'inclusions de mica vert",
+            RareEssenceKind::Chalcedony => "Forme fibreuse de silice cryptocristalline aux teintes douces",
+            RareEssenceKind::Chrysoprase => "Calcédoine vert pomme imprégnée de silicate de nickel",
+            RareEssenceKind::Carnelian => "Variété d'agate rouge feu colorée par les oxydes de fer",
+            RareEssenceKind::Jasper => "Silice sédimentaire opaque aux riches motifs telluriques",
+            RareEssenceKind::TigerEye => "Quartz chatoyant fibro-radié aux reflets d'or et de bronze",
+            RareEssenceKind::Onyx => "Calcédoine rubanée au noir profond et lustré",
+            RareEssenceKind::Aquamarine => "Béryl bleu diaphane évoquant la pureté des eaux profondes",
+            RareEssenceKind::Amazonite => "Feldspath potassique aux nuances turquoise d'oasis",
+            RareEssenceKind::Apatite => "Phosphate fluoré étincelant aux bleus néon vibrants",
+            RareEssenceKind::Chrysocolla => "Silicate hydraté de cuivre aux tourbillons bleus et verts",
+            RareEssenceKind::Iolite => "Cordiérite pléochroïque oscillant du bleu saphir au violet fumé",
+            RareEssenceKind::Larimar => "Pectolite bleu ciel volcanique endémique et vaporeuse",
+            RareEssenceKind::Peridot => "Olivine gemme issue du manteau supérieur de la croûte",
+            RareEssenceKind::Prehnite => "Silicate vert tilleul aux concrétions translucides",
+            RareEssenceKind::Sodalite => "Feldspathoïde bleu royal marbré de calcite blanche",
+            RareEssenceKind::Tanzanite => "Zoïsite trichroïque bleu-indigo découverte aux pieds du volcan",
+            RareEssenceKind::Turquoise => "Phosphate alumineux de cuivre aux teintes célestes azurées",
+            RareEssenceKind::Garnet => "Nésosilicate rouge grenat cristallisé en dodécaèdres parfaits",
+            RareEssenceKind::Kunzite => "Spodumène rose violacé pléochroïque d'une grande limpidité",
+            RareEssenceKind::Morganite => "Béryl rose pêche nommé en hommage aux mécènes de gemmes",
+            RareEssenceKind::Rhodochrosite => "Carbonate de manganèse rose framboise à zonage rubané",
+            RareEssenceKind::Rhodonite => "Inosilicate rose carmin rehaussé de dendrites d'oxyde noir",
+            RareEssenceKind::Spinel => "Oxyde cristallin éclatant à la réfraction ardente",
+            RareEssenceKind::Tourmaline => "Borosilicate complexe aux prismes polychromes étincelants",
+            RareEssenceKind::Alexandrite => "Chrysobéryl caméléon vert au jour et pourpre sous la lampe",
+            RareEssenceKind::Labradorite => "Feldspath à labradorescence bleutée irisée comme une aurore",
+            RareEssenceKind::LapisLazuli => "Roche métamorphique outremer semée d'étoiles de pyrite dorée",
+            RareEssenceKind::Malachite => "Carbonate basique de cuivre aux cernes de croissance émeraudes",
+            RareEssenceKind::Obsidian => "Verre volcanique vitreux né du refroidissement soudain du magma",
+            RareEssenceKind::Opal => "Silice hydratée diffractant la lumière en feux multicolores",
+            RareEssenceKind::Moonstone => "Feldspath adulaire baigné d'un chatoiement bleuâtre lunaire",
+            RareEssenceKind::Sunstone => "Oligoclase miroitant d'éclats scintillants d'hématite",
+            RareEssenceKind::Topaz => "Nésosilicate fluoré à la dureté remarquable et à l'éclat solaire",
+            RareEssenceKind::Zircon => "Plus ancien minéral de la Terre à la brillance adamantine",
+            RareEssenceKind::Coral => "Squelette calcaire rouge façonné par les colonies récifales",
+            RareEssenceKind::MotherOfPearl => "Revêtement biominéral irisé tapissant l'intérieur des coquilles",
+            RareEssenceKind::Pearl => "Concrétion sphérique soyeuse secrétée par les mollusques nacriers",
         }
     }
 
     pub fn color(&self) -> egui::Color32 {
         match self {
             RareEssenceKind::Celestial => egui::Color32::from_rgb(73, 215, 244),
-            RareEssenceKind::Amber => egui::Color32::from_rgb(255, 185, 35),
-            RareEssenceKind::Amethyst => egui::Color32::from_rgb(195, 85, 255),
+            RareEssenceKind::Amber => egui::Color32::from_rgb(255, 170, 30),
+            RareEssenceKind::Amethyst => egui::Color32::from_rgb(165, 80, 225),
             RareEssenceKind::Emerald => egui::Color32::from_rgb(63, 229, 108),
             RareEssenceKind::Ignis => egui::Color32::from_rgb(255, 85, 85),
+            RareEssenceKind::Ametrine => egui::Color32::from_rgb(210, 135, 195),
+            RareEssenceKind::Citrine => egui::Color32::from_rgb(240, 190, 40),
+            RareEssenceKind::RoseQuartz => egui::Color32::from_rgb(248, 180, 200),
+            RareEssenceKind::SmokyQuartz => egui::Color32::from_rgb(145, 118, 98),
+            RareEssenceKind::Agate => egui::Color32::from_rgb(215, 165, 125),
+            RareEssenceKind::Aventurine => egui::Color32::from_rgb(78, 185, 120),
+            RareEssenceKind::Chalcedony => egui::Color32::from_rgb(168, 198, 228),
+            RareEssenceKind::Chrysoprase => egui::Color32::from_rgb(112, 222, 124),
+            RareEssenceKind::Carnelian => egui::Color32::from_rgb(238, 98, 42),
+            RareEssenceKind::Jasper => egui::Color32::from_rgb(188, 78, 58),
+            RareEssenceKind::TigerEye => egui::Color32::from_rgb(198, 142, 38),
+            RareEssenceKind::Onyx => egui::Color32::from_rgb(52, 54, 62),
+            RareEssenceKind::Aquamarine => egui::Color32::from_rgb(118, 224, 248),
+            RareEssenceKind::Amazonite => egui::Color32::from_rgb(82, 208, 184),
+            RareEssenceKind::Apatite => egui::Color32::from_rgb(42, 178, 238),
+            RareEssenceKind::Chrysocolla => egui::Color32::from_rgb(58, 194, 174),
+            RareEssenceKind::Iolite => egui::Color32::from_rgb(102, 114, 210),
+            RareEssenceKind::Larimar => egui::Color32::from_rgb(105, 212, 242),
+            RareEssenceKind::Peridot => egui::Color32::from_rgb(164, 218, 52),
+            RareEssenceKind::Prehnite => egui::Color32::from_rgb(184, 228, 124),
+            RareEssenceKind::Sodalite => egui::Color32::from_rgb(52, 88, 188),
+            RareEssenceKind::Tanzanite => egui::Color32::from_rgb(88, 78, 220),
+            RareEssenceKind::Turquoise => egui::Color32::from_rgb(68, 214, 214),
+            RareEssenceKind::Garnet => egui::Color32::from_rgb(178, 32, 48),
+            RareEssenceKind::Kunzite => egui::Color32::from_rgb(228, 164, 224),
+            RareEssenceKind::Morganite => egui::Color32::from_rgb(248, 184, 164),
+            RareEssenceKind::Rhodochrosite => egui::Color32::from_rgb(238, 84, 124),
+            RareEssenceKind::Rhodonite => egui::Color32::from_rgb(208, 108, 128),
+            RareEssenceKind::Spinel => egui::Color32::from_rgb(228, 48, 74),
+            RareEssenceKind::Tourmaline => egui::Color32::from_rgb(198, 74, 144),
+            RareEssenceKind::Alexandrite => egui::Color32::from_rgb(124, 174, 144),
+            RareEssenceKind::Labradorite => egui::Color32::from_rgb(84, 148, 178),
+            RareEssenceKind::LapisLazuli => egui::Color32::from_rgb(38, 78, 188),
+            RareEssenceKind::Malachite => egui::Color32::from_rgb(48, 164, 94),
+            RareEssenceKind::Obsidian => egui::Color32::from_rgb(42, 44, 52),
+            RareEssenceKind::Opal => egui::Color32::from_rgb(224, 234, 248),
+            RareEssenceKind::Moonstone => egui::Color32::from_rgb(214, 228, 248),
+            RareEssenceKind::Sunstone => egui::Color32::from_rgb(244, 144, 64),
+            RareEssenceKind::Topaz => egui::Color32::from_rgb(252, 198, 64),
+            RareEssenceKind::Zircon => egui::Color32::from_rgb(218, 124, 74),
+            RareEssenceKind::Coral => egui::Color32::from_rgb(244, 94, 78),
+            RareEssenceKind::MotherOfPearl => egui::Color32::from_rgb(238, 234, 228),
+            RareEssenceKind::Pearl => egui::Color32::from_rgb(248, 244, 238),
         }
+    }
+
+    pub fn all_variants() -> &'static [RareEssenceKind] {
+        &[
+            // 6 orbes
+            RareEssenceKind::Alexandrite,
+            RareEssenceKind::Tanzanite,
+            RareEssenceKind::Spinel,
+            RareEssenceKind::Larimar,
+            RareEssenceKind::Opal,
+            // 5 orbes
+            RareEssenceKind::Emerald,
+            RareEssenceKind::Tourmaline,
+            RareEssenceKind::LapisLazuli,
+            RareEssenceKind::Topaz,
+            RareEssenceKind::Aquamarine,
+            // 4 orbes
+            RareEssenceKind::Amethyst,
+            RareEssenceKind::Ametrine,
+            RareEssenceKind::Citrine,
+            RareEssenceKind::RoseQuartz,
+            RareEssenceKind::SmokyQuartz,
+            RareEssenceKind::Agate,
+            RareEssenceKind::Aventurine,
+            RareEssenceKind::Chalcedony,
+            RareEssenceKind::Chrysoprase,
+            RareEssenceKind::Carnelian,
+            RareEssenceKind::Jasper,
+            RareEssenceKind::TigerEye,
+            RareEssenceKind::Onyx,
+            RareEssenceKind::Amazonite,
+            RareEssenceKind::Apatite,
+            RareEssenceKind::Chrysocolla,
+            RareEssenceKind::Iolite,
+            RareEssenceKind::Larimar,
+            RareEssenceKind::Peridot,
+            RareEssenceKind::Prehnite,
+            RareEssenceKind::Sodalite,
+            RareEssenceKind::Turquoise,
+            RareEssenceKind::Garnet,
+            RareEssenceKind::Kunzite,
+            RareEssenceKind::Morganite,
+            RareEssenceKind::Rhodochrosite,
+            RareEssenceKind::Rhodonite,
+            RareEssenceKind::Labradorite,
+            RareEssenceKind::Malachite,
+            RareEssenceKind::Obsidian,
+            RareEssenceKind::Moonstone,
+            RareEssenceKind::Sunstone,
+            RareEssenceKind::Zircon,
+            RareEssenceKind::Amber,
+            RareEssenceKind::Coral,
+            RareEssenceKind::MotherOfPearl,
+            RareEssenceKind::Pearl,
+            // 2 orbes
+            RareEssenceKind::Celestial,
+            RareEssenceKind::Ignis,
+        ]
     }
 }
 
@@ -733,15 +954,76 @@ pub fn sample_rare_material(pos: [f32; 3]) -> Option<RareEssenceKind> {
     let ground_y = procedural_base_height(pos[0], pos[2]);
     let depth = ground_y - pos[1];
 
-    if depth > 0.4 && (h % 100) < 38 {
+    if depth > 0.35 && (h % 100) < 42 {
         let biome = sample_biome(pos[0], pos[2]);
+        let tier = (h >> 4) % 12;
         let essence = match biome {
-            BiomeKind::Snow => RareEssenceKind::Celestial,
-            BiomeKind::Desert => RareEssenceKind::Amber,
-            BiomeKind::Plateau => RareEssenceKind::Amethyst,
-            BiomeKind::Plains => RareEssenceKind::Emerald,
+            BiomeKind::Snow => match tier {
+                0 => RareEssenceKind::Aquamarine,
+                1 => RareEssenceKind::Larimar,
+                2 => RareEssenceKind::Iolite,
+                3 => RareEssenceKind::Moonstone,
+                4 => RareEssenceKind::Tanzanite,
+                5 => RareEssenceKind::Opal,
+                6 => RareEssenceKind::Chalcedony,
+                7 => RareEssenceKind::Apatite,
+                8 => RareEssenceKind::Pearl,
+                _ => RareEssenceKind::Celestial,
+            },
+            BiomeKind::Desert => match tier {
+                0 => RareEssenceKind::TigerEye,
+                1 => RareEssenceKind::Carnelian,
+                2 => RareEssenceKind::Jasper,
+                3 => RareEssenceKind::Sunstone,
+                4 => RareEssenceKind::Citrine,
+                5 => RareEssenceKind::Turquoise,
+                6 => RareEssenceKind::Topaz,
+                7 => RareEssenceKind::Agate,
+                8 => RareEssenceKind::Amber,
+                _ => RareEssenceKind::Onyx,
+            },
+            BiomeKind::Plateau => match tier {
+                0 => RareEssenceKind::Malachite,
+                1 => RareEssenceKind::Chrysocolla,
+                2 => RareEssenceKind::Ametrine,
+                3 => RareEssenceKind::Rhodochrosite,
+                4 => RareEssenceKind::Morganite,
+                5 => RareEssenceKind::RoseQuartz,
+                6 => RareEssenceKind::Rhodonite,
+                7 => RareEssenceKind::Tourmaline,
+                8 => RareEssenceKind::Coral,
+                _ => RareEssenceKind::Amethyst,
+            },
+            BiomeKind::Plains => match tier {
+                0 => RareEssenceKind::Aventurine,
+                1 => RareEssenceKind::Chrysoprase,
+                2 => RareEssenceKind::Amazonite,
+                3 => RareEssenceKind::Peridot,
+                4 => RareEssenceKind::Prehnite,
+                5 => RareEssenceKind::Sodalite,
+                6 => RareEssenceKind::MotherOfPearl,
+                7 => RareEssenceKind::Emerald,
+                _ => RareEssenceKind::Aventurine,
+            },
             BiomeKind::Mountains => {
-                if depth > 3.0 { RareEssenceKind::Ignis } else { RareEssenceKind::Celestial }
+                if depth > 3.8 {
+                    match tier % 5 {
+                        0 => RareEssenceKind::Ignis,
+                        1 => RareEssenceKind::Obsidian,
+                        2 => RareEssenceKind::Garnet,
+                        3 => RareEssenceKind::Spinel,
+                        _ => RareEssenceKind::SmokyQuartz,
+                    }
+                } else {
+                    match tier % 6 {
+                        0 => RareEssenceKind::Alexandrite,
+                        1 => RareEssenceKind::Labradorite,
+                        2 => RareEssenceKind::LapisLazuli,
+                        3 => RareEssenceKind::Zircon,
+                        4 => RareEssenceKind::Kunzite,
+                        _ => RareEssenceKind::Celestial,
+                    }
+                }
             }
         };
         Some(essence)
@@ -1749,9 +2031,7 @@ impl VoxelTerrain {
                 && (s.half_height - slab.half_height).abs() < 1e-3
         }) {
             self.slabs.swap_remove(idx);
-        self.target_version = self.target_version.wrapping_add(1);
-        self.apply_local_mesh_delta(slab);
-        self.needs_gpu_reupload = true;
+            self.target_version = self.target_version.wrapping_add(1);
             self.recompute_neighbors();
             self.is_dirty = true;
             self.save_chunk(chunk_coord);
@@ -1760,89 +2040,10 @@ impl VoxelTerrain {
 
         self.slabs.push(slab);
         self.target_version = self.target_version.wrapping_add(1);
-        self.apply_local_mesh_delta(slab);
-        self.needs_gpu_reupload = true;
         self.recompute_neighbors();
         self.is_dirty = true;
         self.save_chunk(chunk_coord);
         true
-    }
-
-    pub fn apply_local_mesh_delta(&mut self, slab: TerrainSlab) {
-        let hx = slab.half_size;
-        let hy = slab.half_height;
-        let hz = slab.half_size;
-        let cx = slab.center[0];
-        let cy = slab.center[1];
-        let cz = slab.center[2];
-
-        let min_x = cx - hx;
-        let max_x = cx + hx;
-        let min_y = cy - hy;
-        let max_y = cy + hy;
-        let min_z = cz - hz;
-        let max_z = cz + hz;
-
-        let eps = 0.04f32;
-
-        if !self.current_indices.is_empty() && !self.current_vertices.is_empty() {
-            let mut new_indices = Vec::with_capacity(self.current_indices.len());
-            for chunk in self.current_indices.chunks_exact(3) {
-                let i0 = chunk[0] as usize;
-                let i1 = chunk[1] as usize;
-                let i2 = chunk[2] as usize;
-                if i0 < self.current_vertices.len() && i1 < self.current_vertices.len() && i2 < self.current_vertices.len() {
-                    let v0 = self.current_vertices[i0].position;
-                    let v1 = self.current_vertices[i1].position;
-                    let v2 = self.current_vertices[i2].position;
-
-                    let tri_cx = (v0[0] + v1[0] + v2[0]) / 3.0;
-                    let tri_cy = (v0[1] + v1[1] + v2[1]) / 3.0;
-                    let tri_cz = (v0[2] + v1[2] + v2[2]) / 3.0;
-
-                    let inside_x = tri_cx >= min_x - eps && tri_cx <= max_x + eps;
-                    let inside_y = tri_cy >= min_y - eps && tri_cy <= max_y + eps;
-                    let inside_z = tri_cz >= min_z - eps && tri_cz <= max_z + eps;
-
-                    if !(inside_x && inside_y && inside_z) {
-                        new_indices.extend_from_slice(&[chunk[0], chunk[1], chunk[2]]);
-                    }
-                }
-            }
-            self.current_indices = new_indices;
-        }
-
-        let base_y = procedural_base_height(cx, cz);
-        let biome = sample_biome(cx, cz);
-        let rock_color = sample_biome_color([cx, cy, cz], base_y, biome);
-        let grass_color = sample_biome_surface_color(biome);
-
-        let mut add_quad = |p0: [f32; 3], p1: [f32; 3], p2: [f32; 3], p3: [f32; 3], normal: [f32; 3], color: [f32; 3]| {
-            let start = self.current_vertices.len() as u32;
-            self.current_vertices.push(GpuVertex { position: p0, normal, color });
-            self.current_vertices.push(GpuVertex { position: p1, normal, color });
-            self.current_vertices.push(GpuVertex { position: p2, normal, color });
-            self.current_vertices.push(GpuVertex { position: p3, normal, color });
-            self.current_indices.extend_from_slice(&[start, start + 1, start + 2, start, start + 2, start + 3]);
-        };
-
-        match slab.op {
-            TerrainOpKind::Dig => {
-                add_quad([min_x, min_y, min_z], [min_x, min_y, max_z], [max_x, min_y, max_z], [max_x, min_y, min_z], [0.0, 1.0, 0.0], rock_color);
-                add_quad([min_x, min_y, min_z], [min_x, min_y, max_z], [min_x, max_y, max_z], [min_x, max_y, min_z], [1.0, 0.0, 0.0], rock_color);
-                add_quad([max_x, min_y, max_z], [max_x, max_y, max_z], [max_x, max_y, min_z], [max_x, min_y, min_z], [-1.0, 0.0, 0.0], rock_color);
-                add_quad([max_x, min_y, min_z], [max_x, max_y, min_z], [min_x, max_y, min_z], [min_x, min_y, min_z], [0.0, 0.0, 1.0], rock_color);
-                add_quad([min_x, min_y, max_z], [min_x, max_y, max_z], [max_x, max_y, max_z], [max_x, min_y, max_z], [0.0, 0.0, -1.0], rock_color);
-            }
-            TerrainOpKind::Fill => {
-                add_quad([min_x, max_y, min_z], [min_x, max_y, max_z], [max_x, max_y, max_z], [max_x, max_y, min_z], [0.0, 1.0, 0.0], grass_color);
-                add_quad([min_x, min_y, max_z], [min_x, min_y, min_z], [max_x, min_y, min_z], [max_x, min_y, max_z], [0.0, -1.0, 0.0], rock_color);
-                add_quad([min_x, min_y, max_z], [min_x, max_y, max_z], [min_x, max_y, min_z], [min_x, min_y, min_z], [-1.0, 0.0, 0.0], rock_color);
-                add_quad([max_x, min_y, min_z], [max_x, max_y, min_z], [max_x, max_y, max_z], [max_x, min_y, max_z], [1.0, 0.0, 0.0], rock_color);
-                add_quad([min_x, min_y, min_z], [max_x, min_y, min_z], [max_x, max_y, min_z], [min_x, max_y, min_z], [0.0, 0.0, -1.0], rock_color);
-                add_quad([max_x, min_y, max_z], [max_x, max_y, max_z], [min_x, max_y, max_z], [min_x, min_y, max_z], [0.0, 0.0, 1.0], rock_color);
-            }
-        }
     }
 
     pub fn dig_slab(&mut self, center: [f32; 3], half_size: f32, half_height: f32) -> bool {
@@ -1906,12 +2107,10 @@ impl VoxelTerrain {
         while let Ok(result) = self.mesh_receiver.try_recv() {
             if result.version >= self.mesh_version {
                 self.mesh_version = result.version;
-                if result.version == self.target_version || self.current_vertices.is_empty() {
-                    self.current_vertices = result.vertices;
-                    self.current_indices = result.indices;
-                    self.origin = result.origin;
-                    self.needs_gpu_reupload = true;
-                }
+                self.current_vertices = result.vertices;
+                self.current_indices = result.indices;
+                self.origin = result.origin;
+                self.needs_gpu_reupload = true;
             }
         }
 
@@ -3370,14 +3569,22 @@ impl MultiverseApp {
 
     pub fn check_and_spawn_essence_orb(&mut self, center: [f32; 3]) {
         if let Some(essence) = sample_rare_material(center) {
-            self.spiritual_orbs.push(SpiritualOrb {
-                id: Uuid::new_v4(),
-                essence,
-                base_position: [center[0], center[1] + 0.25, center[2]],
-                current_position: [center[0], center[1] + 0.25, center[2]],
-                created_at: std::time::Instant::now(),
-            });
-            self.add_log_message(format!("Filon rare déterré : orbe d'essence ({}) apparu", essence.display_name()));
+            let count = essence.orb_yield();
+            for i in 0..count {
+                let angle = i as f32 * 2.399_963_2; // Angle d'or pour distribution spatiale naturelle
+                let radius = if i == 0 { 0.0 } else { 0.22 + (i as f32 * 0.08).min(0.55) };
+                let ox = angle.cos() * radius;
+                let oz = angle.sin() * radius;
+                let oy = 0.22 + (i as f32 * 0.10);
+                self.spiritual_orbs.push(SpiritualOrb {
+                    id: Uuid::new_v4(),
+                    essence,
+                    base_position: [center[0] + ox, center[1] + oy, center[2] + oz],
+                    current_position: [center[0] + ox, center[1] + oy, center[2] + oz],
+                    created_at: std::time::Instant::now() + std::time::Duration::from_millis((i as u64) * 45),
+                });
+            }
+            self.add_log_message(format!("Filon précieux déterré : {} (famille : {}) — {} orbes libérés", essence.display_name(), essence.family_name(), count));
         }
     }
 
@@ -3407,24 +3614,19 @@ impl MultiverseApp {
         if clean_name.is_empty() {
             return;
         }
-        if let Some(peer) = self.cached_peers.iter().find(|p| p.id == target_peer_id) {
-            let url = format!("{}/message", peer.endpoint.trim_end_matches('/'));
-            let payload = serde_json::json!({
-                "id": Uuid::new_v4(),
-                "sender_id": self.local_id,
-                "channel": "identity_sync",
-                "content": serde_json::json!({
-                    "username": clean_name,
-                    "is_reply": true,
-                }),
-                "timestamp": chrono::Utc::now(),
-                "priority": "high",
-            });
-            let client = self.http_client.clone();
-            tokio::spawn(async move {
-                let _ = client.post(&url).json(&payload).send().await;
-            });
-        }
+        let payload = serde_json::json!({
+            "username": clean_name,
+            "is_reply": true,
+        });
+        send_peer_direct_message(
+            self.peers.clone(),
+            self.local_id,
+            target_peer_id,
+            "identity_sync".to_string(),
+            payload,
+            MessagePriority::High,
+            self.http_client.clone(),
+        );
     }
 
     fn load_models_registry() -> HashMap<String, DynamicModelDef> {
@@ -3785,20 +3987,38 @@ impl MultiverseApp {
         self.llm_status = format!("Commande réseau exécutée : {}", action_json);
         let client = self.http_client.clone();
         let self_ep = self.local_endpoint.clone();
+        let peers_arc = self.peers.clone();
+        let local_id = self.local_id;
         let priority = action_json.get("priority").and_then(|v| v.as_str()).unwrap_or("normal").to_string();
         let action_clone = action_json.clone();
         tokio::spawn(async move {
             if let Some(endpoint) = action_clone.get("target_endpoint").and_then(|v| v.as_str()) {
-                let url = format!("{}/message", endpoint.trim_end_matches('/'));
-                let payload = serde_json::json!({
-                    "id": Uuid::new_v4(),
-                    "sender_id": Uuid::new_v4(),
-                    "channel": action_clone.get("channel").and_then(|v| v.as_str()).unwrap_or("general"),
-                    "content": action_clone.get("content").unwrap_or(&serde_json::Value::Null),
-                    "timestamp": chrono::Utc::now(),
-                    "priority": priority,
-                });
-                let _ = client.post(&url).json(&payload).send().await;
+                let target_peer_id = {
+                    let guard = peers_arc.read().await;
+                    guard.values().find(|p| p.endpoint == endpoint).map(|p| p.id)
+                };
+                if let Some(target_id) = target_peer_id {
+                    let channel = action_clone.get("channel").and_then(|v| v.as_str()).unwrap_or("general").to_string();
+                    let content = action_clone.get("content").cloned().unwrap_or(serde_json::Value::Null);
+                    let prio = match priority.as_str() {
+                        "low" => MessagePriority::Low,
+                        "high" => MessagePriority::High,
+                        "critical" => MessagePriority::Critical,
+                        _ => MessagePriority::Normal,
+                    };
+                    send_peer_direct_message(peers_arc, local_id, target_id, channel, content, prio, client);
+                } else {
+                    let url = format!("{}/message", endpoint.trim_end_matches('/'));
+                    let payload = serde_json::json!({
+                        "id": Uuid::new_v4(),
+                        "sender_id": local_id,
+                        "channel": action_clone.get("channel").and_then(|v| v.as_str()).unwrap_or("general"),
+                        "content": action_clone.get("content").unwrap_or(&serde_json::Value::Null),
+                        "timestamp": chrono::Utc::now(),
+                        "priority": priority,
+                    });
+                    let _ = client.post(&url).json(&payload).send().await;
+                }
             } else if action_clone.get("action").and_then(|v| v.as_str()) == Some("broadcast") {
                 let url = format!("{}/broadcast", self_ep.trim_end_matches('/'));
                 let payload = serde_json::json!({
@@ -4651,104 +4871,67 @@ impl MultiverseApp {
     }
 
     pub fn send_terrain_chunk(&self, target_peer_id: Uuid, chunk_coord: [i32; 2], slabs: Vec<TerrainSlab>) {
-        if let Some(peer) = self.cached_peers.iter().find(|p| p.id == target_peer_id) {
-            let url = format!("{}/message", peer.endpoint.trim_end_matches('/'));
-            let payload = serde_json::json!({
-                "id": Uuid::new_v4(),
-                "sender_id": self.local_id,
-                "channel": "terrain_sync",
-                "content": serde_json::to_value(TerrainSyncMessage::ChunkResponse { chunk_coord, slabs }).unwrap_or(serde_json::Value::Null),
-                "timestamp": chrono::Utc::now(),
-                "priority": "normal",
-            });
-            let client = self.http_client.clone();
-            tokio::spawn(async move {
-                let _ = client.post(&url).json(&payload).send().await;
-            });
-        }
+        let content = serde_json::to_value(TerrainSyncMessage::ChunkResponse { chunk_coord, slabs }).unwrap_or(serde_json::Value::Null);
+        send_peer_direct_message(
+            self.peers.clone(),
+            self.local_id,
+            target_peer_id,
+            "terrain_sync".to_string(),
+            content,
+            MessagePriority::Normal,
+            self.http_client.clone(),
+        );
     }
 
     fn send_instance_to_peer(&mut self, instance: ModelInstance, target_peer_id: Uuid) {
-        let target_endpoint = self
-            .cached_peers
-            .iter()
-            .find(|p| p.id == target_peer_id)
-            .map(|p| p.endpoint.clone());
+        let assets = Self::gather_assets_for_instances(&[instance.clone()]);
+        let payload = serde_json::to_value(ModelSyncPayload {
+            sync_type: "bundle".to_string(),
+            instance: Some(instance.clone()),
+            bundle: Some(ResourceBundle {
+                bundle_id: Uuid::new_v4(),
+                sender_id: self.local_id,
+                label: format!("Instance {}", instance.model.model_name),
+                models: vec![instance.model.clone()],
+                instances: vec![instance],
+                created_at: chrono::Utc::now(),
+                assets,
+            }),
+            deleted_model_name: None,
+            deleted_instance_id: None,
+        }).unwrap_or(serde_json::Value::Null);
 
-        if let Some(endpoint) = target_endpoint {
-                let assets = Self::gather_assets_for_instances(&[instance.clone()]);
-            let payload = serde_json::json!({
-                "id": Uuid::new_v4(),
-                "sender_id": self.local_id,
-                "channel": "model_sync",
-                "content": serde_json::to_value(ModelSyncPayload {
-                    sync_type: "bundle".to_string(),
-                    instance: Some(instance.clone()),
-                    bundle: Some(ResourceBundle {
-                        bundle_id: Uuid::new_v4(),
-                        sender_id: self.local_id,
-                        label: format!("Instance {}", instance.model.model_name),
-                        models: vec![instance.model.clone()],
-                        instances: vec![instance],
-                        created_at: chrono::Utc::now(),
-                        assets,
-                    }),
-                    deleted_model_name: None,
-                    deleted_instance_id: None,
-                }).unwrap_or(serde_json::Value::Null),
-                "timestamp": chrono::Utc::now(),
-            });
-
-            let client = self.http_client.clone();
-            let ep_clone = endpoint.clone();
-            let peers_arc = self.peers.clone();
-            tokio::spawn(async move {
-                let url = format!("{}/message", ep_clone.trim_end_matches('/'));
-                if let Err(err) = client.post(&url).json(&payload).send().await {
-                    tracing::warn!(%err, endpoint = %ep_clone, "Échec d'envoi : pair déconnecté");
-                    let mut guard = peers_arc.write().await;
-                    guard.remove(&target_peer_id);
-                }
-            });
-            self.llm_status = format!("Instance envoyée avec succès au pair {endpoint}");
-        }
+        send_peer_direct_message(
+            self.peers.clone(),
+            self.local_id,
+            target_peer_id,
+            "model_sync".to_string(),
+            payload,
+            MessagePriority::Normal,
+            self.http_client.clone(),
+        );
+        self.llm_status = "Instance transmise sous sceau cryptographique".to_string();
     }
 
     fn send_bundle_to_peer(&mut self, bundle: ResourceBundle, target_peer_id: Uuid) {
-        let target_endpoint = self
-            .cached_peers
-            .iter()
-            .find(|p| p.id == target_peer_id)
-            .map(|p| p.endpoint.clone());
+        let payload = serde_json::to_value(ModelSyncPayload {
+            sync_type: "bundle".to_string(),
+            instance: None,
+            bundle: Some(bundle),
+            deleted_model_name: None,
+            deleted_instance_id: None,
+        }).unwrap_or(serde_json::Value::Null);
 
-        if let Some(endpoint) = target_endpoint {
-            let payload = serde_json::json!({
-                "id": Uuid::new_v4(),
-                "sender_id": self.local_id,
-                "channel": "model_sync",
-                "content": serde_json::to_value(ModelSyncPayload {
-                    sync_type: "bundle".to_string(),
-                    instance: None,
-                    bundle: Some(bundle),
-                    deleted_model_name: None,
-                    deleted_instance_id: None,
-                }).unwrap_or(serde_json::Value::Null),
-                "timestamp": chrono::Utc::now(),
-            });
-
-            let client = self.http_client.clone();
-            let ep_clone = endpoint.clone();
-            let peers_arc = self.peers.clone();
-            tokio::spawn(async move {
-                let url = format!("{}/message", ep_clone.trim_end_matches('/'));
-                if let Err(err) = client.post(&url).json(&payload).send().await {
-                    tracing::warn!(%err, endpoint = %ep_clone, "Échec d'envoi du pack : pair déconnecté");
-                    let mut guard = peers_arc.write().await;
-                    guard.remove(&target_peer_id);
-                }
-            });
-            self.llm_status = format!("Pack de ressources envoyé au pair {endpoint}");
-        }
+        send_peer_direct_message(
+            self.peers.clone(),
+            self.local_id,
+            target_peer_id,
+            "model_sync".to_string(),
+            payload,
+            MessagePriority::Normal,
+            self.http_client.clone(),
+        );
+        self.llm_status = "Pack de ressources transmis sous sceau cryptographique".to_string();
     }
 
     fn broadcast_bundle(&mut self, bundle: ResourceBundle) {
@@ -6121,40 +6304,44 @@ impl eframe::App for MultiverseApp {
                             ui.label("Flux d'échange de maillage actif");
                         }
                         RailDrawerTab::Essences => {
-                            ui.label("Matériaux rares recueillis dans le terrain géologique :");
+                            ui.label("Pierres semi-précieuses et essences recueillies :");
                             ui.add_space(4.0);
-
-                            let all_essences = [
-                                RareEssenceKind::Celestial,
-                                RareEssenceKind::Amber,
-                                RareEssenceKind::Amethyst,
-                                RareEssenceKind::Emerald,
-                                RareEssenceKind::Ignis,
-                            ];
+                            let mut all_essences = RareEssenceKind::all_variants().to_vec();
+                            all_essences.sort_by(|a, b| {
+                                let count_a = self.spiritual_inventory.get(a).copied().unwrap_or(0);
+                                let count_b = self.spiritual_inventory.get(b).copied().unwrap_or(0);
+                                count_b.cmp(&count_a)
+                                    .then_with(|| b.orb_yield().cmp(&a.orb_yield()))
+                                    .then_with(|| a.display_name().cmp(b.display_name()))
+                            });
 
                             egui::ScrollArea::vertical()
                                 .id_salt("essences_inventory_scroll")
                                 .show(ui, |ui| {
                                     for essence in all_essences {
                                         let count = self.spiritual_inventory.get(&essence).copied().unwrap_or(0);
+                                    if count > 0 || ui.input(|i| i.modifiers.alt) {
                                         ui.group(|ui| {
                                             ui.horizontal(|ui| {
                                                 let (circle_rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
                                                 ui.painter().circle_filled(circle_rect.center(), 7.0, essence.color());
                                                 ui.painter().circle_stroke(circle_rect.center(), 7.0, egui::Stroke::new(1.0, egui::Color32::WHITE));
                                                 ui.strong(egui::RichText::new(essence.display_name()).color(egui::Color32::from_rgb(222, 227, 231)));
+                                                ui.small(egui::RichText::new(format!("({} orbes max)", essence.orb_yield())).color(egui::Color32::from_rgb(140, 175, 160)));
                                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                                     ui.monospace(egui::RichText::new(format!("{count} orbes")).strong().color(essence.color()));
                                                 });
-                                            });
+                                                });
+                                            ui.small(egui::RichText::new(format!("Famille : {}", essence.family_name())).color(egui::Color32::from_rgb(140, 175, 160)));
                                             ui.small(egui::RichText::new(essence.description()).color(egui::Color32::from_rgb(187, 203, 184)));
-                                        });
+                                            });
                                         ui.add_space(4.0);
+                                    }
                                     }
 
                                     ui.add_space(8.0);
                                     ui.separator();
-                                    ui.small("Astuce : creusez en profondeur dans la roche pour découvrir des filons et absorber leurs orbes spirituels.");
+                                ui.small("Astuce : les filons de pierres semi-précieuses libèrent de multiples orbes à chaque coup de pioche.");
                                 });
                         }
                         RailDrawerTab::Settings => {
@@ -7010,7 +7197,7 @@ impl eframe::App for MultiverseApp {
                         continue;
                     }
 
-                    let (screen_pos, _, visible) = transform_and_project_point(
+                    let (screen_pos, dist_z, visible) = transform_and_project_point(
                         orb.current_position,
                         self.camera_coords,
                         cy,
@@ -7025,10 +7212,11 @@ impl eframe::App for MultiverseApp {
                     if visible {
                         let col = orb.essence.color();
                         let pulse = 1.0 + (elapsed * 4.0).sin() * 0.25;
+                        let dist_factor = if is_iso { 1.0 } else { (3.5 / dist_z.max(0.8)).clamp(0.55, 1.35) };
                         let halo_col = egui::Color32::from_rgba_premultiplied(col.r() / 3, col.g() / 3, col.b() / 3, 50);
-                        painter.circle_filled(screen_pos, 16.0 * pulse, halo_col);
-                        painter.circle_filled(screen_pos, 9.0 * pulse, col);
-                        painter.circle_filled(screen_pos, 4.0, egui::Color32::WHITE);
+                        painter.circle_filled(screen_pos, 7.0 * pulse * dist_factor, halo_col);
+                        painter.circle_filled(screen_pos, 3.8 * pulse * dist_factor, col);
+                        painter.circle_filled(screen_pos, 1.6 * dist_factor, egui::Color32::WHITE);
                     }
                 }
 
@@ -8654,6 +8842,53 @@ fn render_xml_ui(ui: &mut egui::Ui, node: &UiNode) {
             ui.separator();
         }
     }
+}
+
+/// Expédie un message P2P direct en appliquant la transition mathématique d'état
+pub fn send_peer_direct_message(
+    peers: Arc<RwLock<HashMap<Uuid, PeerInfo>>>,
+    local_id: Uuid,
+    target_peer_id: Uuid,
+    channel: String,
+    content: serde_json::Value,
+    priority: MessagePriority,
+    client: reqwest::Client,
+) {
+    tokio::spawn(async move {
+        let message_payload = {
+            let mut guard = peers.write().await;
+            if let Some(peer) = guard.get_mut(&target_peer_id) {
+                peer.outgoing_sequence += 1;
+                let content_str = serde_json::to_string(&content).unwrap_or_default();
+                peer.outgoing_state_hash = compute_protocol_state_hash(
+                    &peer.outgoing_state_hash,
+                    &local_id,
+                    peer.outgoing_sequence,
+                    &channel,
+                    &content_str,
+                );
+                let msg = DirectMessage {
+                    id: Uuid::new_v4(),
+                    sender_id: local_id,
+                    channel,
+                    content,
+                    timestamp: chrono::Utc::now(),
+                    auth_token: peer.outgoing_token.clone(),
+                    priority,
+                    sequence: peer.outgoing_sequence,
+                    state_proof: peer.outgoing_state_hash,
+                };
+                Some((peer.endpoint.clone(), msg))
+            } else {
+                None
+            }
+        };
+
+        if let Some((endpoint, msg)) = message_payload {
+            let url = format!("{}/message", endpoint.trim_end_matches('/'));
+            let _ = client.post(&url).json(&msg).send().await;
+        }
+    });
 }
 
 pub fn run_ui(
