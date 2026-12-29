@@ -299,6 +299,18 @@ impl SpatialActionVault {
             return Err("Action hors de portée spatiale de l'utilisateur");
         }
 
+        let player_chunk = [
+            (player_pos[0] / TERRAIN_CHUNK_WORLD_SIZE).floor() as i32,
+            (player_pos[2] / TERRAIN_CHUNK_WORLD_SIZE).floor() as i32,
+        ];
+        let target_chunk = [
+            (target_pos[0] / TERRAIN_CHUNK_WORLD_SIZE).floor() as i32,
+            (target_pos[2] / TERRAIN_CHUNK_WORLD_SIZE).floor() as i32,
+        ];
+        if (player_chunk[0] - target_chunk[0]).abs() > 1 || (player_chunk[1] - target_chunk[1]).abs() > 1 {
+            return Err("Action géologique hors du voisinage immédiat du personnage");
+        }
+
         let now_millis = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -360,6 +372,18 @@ impl SpatialActionVault {
         let max_dist = self.max_reach_distance * 1.15;
         if distance_sq > max_dist * max_dist {
             return Err("Action géologique hors de portée euclidienne");
+        }
+
+        let actor_chunk = [
+            (proof.actor_pos[0] / TERRAIN_CHUNK_WORLD_SIZE).floor() as i32,
+            (proof.actor_pos[2] / TERRAIN_CHUNK_WORLD_SIZE).floor() as i32,
+        ];
+        let target_chunk = [
+            (target_pos[0] / TERRAIN_CHUNK_WORLD_SIZE).floor() as i32,
+            (target_pos[2] / TERRAIN_CHUNK_WORLD_SIZE).floor() as i32,
+        ];
+        if (actor_chunk[0] - target_chunk[0]).abs() > 1 || (actor_chunk[1] - target_chunk[1]).abs() > 1 {
+            return Err("Action géologique du pair hors du voisinage immédiat de sa position");
         }
 
         let now = std::time::Instant::now();
@@ -2956,6 +2980,7 @@ pub struct MultiverseApp {
     pub action_vault: SpatialActionVault,
     pub peer_vaults: HashMap<Uuid, SpatialActionVault>,
     pub solar_charge: f32,
+    pub last_jump_time: std::time::Instant,
 }
 
 impl MultiverseApp {
@@ -3123,6 +3148,7 @@ impl MultiverseApp {
             action_vault: SpatialActionVault::new(8.0, 70),
             peer_vaults: HashMap::new(),
             solar_charge: 1.0,
+            last_jump_time: std::time::Instant::now() - std::time::Duration::from_secs(5),
         };
         app.relocate_to_activity_hotspot();
         if !app.username.trim().is_empty() {
@@ -4042,6 +4068,10 @@ impl MultiverseApp {
                 }
             }
             "dig_terrain" => {
+                if self.view_mode == ViewMode::Isometric {
+                    self.llm_status = "Modification du terrain désactivée en vue orthographique".to_string();
+                    return;
+                }
                 let pos = cmd.get("position").and_then(|v| v.as_array());
                 let requested_size = cmd.get("size").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
                 let half_size = (requested_size.clamp(0.2, 3.0) * 0.5).max(0.1);
@@ -4079,6 +4109,10 @@ impl MultiverseApp {
                 }
             }
             "fill_terrain" => {
+                if self.view_mode == ViewMode::Isometric {
+                    self.llm_status = "Modification du terrain désactivée en vue orthographique".to_string();
+                    return;
+                }
                 let pos = cmd.get("position").and_then(|v| v.as_array());
                 let requested_size = cmd.get("size").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
                 let half_size = (requested_size.clamp(0.2, 3.0) * 0.5).max(0.1);
@@ -6169,7 +6203,7 @@ impl eframe::App for MultiverseApp {
                 let (center_x, center_y) = (rect.center().x, rect.center().y);
                 let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.1);
 
-                let scene_resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+                let mut scene_resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
 
                 // Bascule de l'épaisseur du gizmo terrain avec Ctrl + molette (1 = dalle x1, 2 = dalle x2, 3 = dalle x3 / cube)
                 if scene_resp.hovered() && ctx.input(|i| i.modifiers.ctrl || i.modifiers.command) {
@@ -6320,7 +6354,7 @@ impl eframe::App for MultiverseApp {
                     } else if !is_on_ground && has_energy {
                         1.35f32
                     } else if !is_on_ground {
-                        0.0f32
+                        0.45f32
                     } else {
                         0.75f32
                     };
@@ -6339,6 +6373,8 @@ impl eframe::App for MultiverseApp {
                             } else if has_energy {
                                 let lift = next_ground - player_feet;
                                 self.solar_charge = (self.solar_charge - lift * 0.05).max(0.0);
+                                self.camera_coords[1] = next_ground + 1.75;
+                            } else {
                                 self.camera_coords[1] = next_ground + 1.75;
                             }
                         } else if alt_drop > 0.28 {
@@ -6402,9 +6438,13 @@ impl eframe::App for MultiverseApp {
                     // Simulation de pesanteur et propulsion jetpack solaire
                     const GRAVITY: f32 = 14.0;
                     if is_on_ground {
-                        if do_jump && self.solar_charge > 0.01 && self.camera_coords[1] + 0.10 < max_cam_y {
-                            self.solar_charge = (self.solar_charge - 0.04).max(0.0);
+                        let can_jump = do_jump
+                            && self.last_jump_time.elapsed() >= std::time::Duration::from_millis(250)
+                            && self.camera_coords[1] + 0.10 < max_cam_y;
+                        if can_jump {
+                            self.last_jump_time = std::time::Instant::now();
                             self.camera_velocity[1] = 6.8;
+                            is_on_ground = false;
                         } else {
                             self.camera_velocity[1] = 0.0;
                             self.camera_coords[1] = min_cam_y;
@@ -6709,9 +6749,10 @@ impl eframe::App for MultiverseApp {
                 });
 
                 // Creusement au clic gauche, empilement au clic droit
-                let is_orbiting = is_iso && scene_resp.dragged();
-                let clicked_dig = !is_orbiting && scene_resp.clicked_by(egui::PointerButton::Primary) && self.dragged_asset.is_none() && (self.view_mode == ViewMode::FirstPerson || self.selected_scene_object.is_none());
-                let clicked_fill = !is_orbiting && scene_resp.clicked_by(egui::PointerButton::Secondary) && self.dragged_asset.is_none();
+                // En vue orthographique (isométrique), la modification du terrain est strictement interdite
+                let can_modify_terrain = self.view_mode == ViewMode::FirstPerson && self.dragged_asset.is_none();
+                let clicked_dig = can_modify_terrain && scene_resp.clicked_by(egui::PointerButton::Primary);
+                let clicked_fill = can_modify_terrain && scene_resp.clicked_by(egui::PointerButton::Secondary);
 
                 if let Some((_ray_dir, hit, normal)) = terrain_hit {
                     if clicked_dig || clicked_fill {
@@ -6802,10 +6843,11 @@ impl eframe::App for MultiverseApp {
                     }
                 }
 
-                // Prévisualisation filaire du bloc sous le curseur
-                if let Some((_ray_dir, hit, normal)) = terrain_hit {
-                    let is_fill_mode = ui.input(|i| i.pointer.button_down(egui::PointerButton::Secondary));
-                    let abs_x = normal[0].abs();
+                // Prévisualisation de la dalle/cube sous le curseur (coins aux traits rouges) et tooltip en vue perspective
+                if !is_iso {
+                    if let Some((_ray_dir, hit, normal)) = terrain_hit {
+                        let is_fill_mode = ui.input(|i| i.pointer.button_down(egui::PointerButton::Secondary));
+                        let abs_x = normal[0].abs();
                     let abs_y = normal[1].abs();
                     let abs_z = normal[2].abs();
                     let dominant_normal = if abs_y >= abs_x && abs_y >= abs_z {
@@ -6842,34 +6884,97 @@ impl eframe::App for MultiverseApp {
                     let min_z = center[2] - half_size;
                     let max_z = center[2] + half_size;
 
-                    let wire_color = if is_fill_mode {
-                        egui::Color32::from_rgb(63, 229, 108)
-                    } else {
-                        egui::Color32::from_rgb(240, 50, 50)
-                    };
-                    let wire_stroke = egui::Stroke::new(1.8_f32, wire_color);
-                    let slab_edges = [
-                        // Face inférieure
-                        ([min_x, min_y, min_z], [max_x, min_y, min_z]),
-                        ([max_x, min_y, min_z], [max_x, min_y, max_z]),
-                        ([max_x, min_y, max_z], [min_x, min_y, max_z]),
-                        ([min_x, min_y, max_z], [min_x, min_y, min_z]),
-                        // Face supérieure
-                        ([min_x, max_y, min_z], [max_x, max_y, min_z]),
-                        ([max_x, max_y, min_z], [max_x, max_y, max_z]),
-                        ([max_x, max_y, max_z], [min_x, max_y, max_z]),
-                        ([min_x, max_y, max_z], [min_x, max_y, min_z]),
-                        // Arêtes verticales
-                        ([min_x, min_y, min_z], [min_x, max_y, min_z]),
-                        ([max_x, min_y, min_z], [max_x, max_y, min_z]),
-                        ([max_x, min_y, max_z], [max_x, max_y, max_z]),
-                        ([min_x, min_y, max_z], [min_x, max_y, max_z]),
-                    ];
+                        // Rendu des 8 coins uniquement avec traits rouges
+                        let corner_color = egui::Color32::from_rgb(240, 45, 45);
+                        let corner_stroke = egui::Stroke::new(2.2_f32, corner_color);
+                        let clen_x = half_size * 0.35;
+                        let clen_y = half_height * 0.35;
+                        let clen_z = half_size * 0.35;
 
-                    for (p1, p2) in slab_edges {
-                        draw_projected_line_segment(
-                            p1, p2, self.camera_coords, cy, sy, cp, sp, center_screen, is_iso, zoom_scale, rect.height(), wire_stroke, &painter,
-                        );
+                        for &cx in &[min_x, max_x] {
+                            let sx = if cx == min_x { clen_x } else { -clen_x };
+                            for &cy_val in &[min_y, max_y] {
+                                let sy_val = if cy_val == min_y { clen_y } else { -clen_y };
+                                for &cz in &[min_z, max_z] {
+                                    let sz = if cz == min_z { clen_z } else { -clen_z };
+                                    let corner = [cx, cy_val, cz];
+                                    draw_projected_line_segment(corner, [cx + sx, cy_val, cz], self.camera_coords, cy, sy, cp, sp, center_screen, is_iso, zoom_scale, rect.height(), corner_stroke, &painter);
+                                    draw_projected_line_segment(corner, [cx, cy_val + sy_val, cz], self.camera_coords, cy, sy, cp, sp, center_screen, is_iso, zoom_scale, rect.height(), corner_stroke, &painter);
+                                    draw_projected_line_segment(corner, [cx, cy_val, cz + sz], self.camera_coords, cy, sy, cp, sp, center_screen, is_iso, zoom_scale, rect.height(), corner_stroke, &painter);
+                                }
+                            }
+                        }
+
+                        // Infobulle sur la nature du terrain rencontré
+                        let ground_y = procedural_base_height(hit[0], hit[2]);
+                        let depth = ground_y - hit[1];
+                        let biome = sample_biome(hit[0], hit[2]);
+                        let nature_str = match biome {
+                            BiomeKind::Plains => {
+                                if depth <= 0.35 { "Herbe fertile (surface)" }
+                                else if depth <= 1.8 { "Terre meuble" }
+                                else if depth <= 4.5 { "Sous-sol rocheux" }
+                                else { "Roche profonde" }
+                            }
+                            BiomeKind::Desert => {
+                                if depth <= 0.50 { "Sable fin désertique" }
+                                else if depth <= 2.2 { "Grès meuble" }
+                                else { "Socle rocheux aride" }
+                            }
+                            BiomeKind::Snow => {
+                                if depth <= 0.45 { "Neige tassée" }
+                                else if depth <= 1.6 { "Glace / pergélisol" }
+                                else { "Roche gelée" }
+                            }
+                            BiomeKind::Plateau => {
+                                if depth <= 0.35 { "Argile cuite" }
+                                else { "Strate sédimentaire" }
+                            }
+                            BiomeKind::Mountains => {
+                                if hit[1] > 12.0 && depth <= 0.45 { "Névé d'altitude" }
+                                else if depth <= 0.40 { "Granite affleurant" }
+                                else { "Massif rocheux compact" }
+                            }
+                        };
+
+                        let rare_essence = sample_rare_material(center);
+                        let dx = center[0] - self.camera_coords[0];
+                        let dy = center[1] - self.camera_coords[1];
+                        let dz = center[2] - self.camera_coords[2];
+                        let distance = (dx * dx + dy * dy + dz * dz).sqrt();
+                        let is_in_reach = distance <= self.action_vault.max_reach_distance;
+                        let player_chunk = [
+                            (self.camera_coords[0] / TERRAIN_CHUNK_WORLD_SIZE).floor() as i32,
+                            (self.camera_coords[2] / TERRAIN_CHUNK_WORLD_SIZE).floor() as i32,
+                        ];
+                        let target_chunk = [
+                            (center[0] / TERRAIN_CHUNK_WORLD_SIZE).floor() as i32,
+                            (center[2] / TERRAIN_CHUNK_WORLD_SIZE).floor() as i32,
+                        ];
+                        let is_neighbor_chunk = (player_chunk[0] - target_chunk[0]).abs() <= 1
+                            && (player_chunk[1] - target_chunk[1]).abs() <= 1;
+                        let can_modify = is_in_reach && is_neighbor_chunk;
+
+                        if !scene_resp.dragged() {
+                            egui::show_tooltip_at_pointer(
+                                ui.ctx(),
+                                ui.layer_id(),
+                                egui::Id::new("terrain_nature_tooltip"),
+                                |ui: &mut egui::Ui| {
+                                    ui.label(egui::RichText::new("Nature du terrain").strong().color(egui::Color32::from_rgb(222, 227, 231)));
+                                    ui.small(format!("Biome : {}", biome.display_name()));
+                                    ui.small(format!("Matière : {nature_str} (prof. : {:.1} m)", depth.max(0.0)));
+                                    if let Some(essence) = rare_essence {
+                                        ui.small(egui::RichText::new(format!("✦ Filon détecté : {}", essence.display_name())).color(essence.color()));
+                                    }
+                                    if can_modify {
+                                        ui.small(egui::RichText::new(format!("Proximité immédiate ({:.1} m) — modifiable", distance)).color(egui::Color32::from_rgb(63, 229, 108)));
+                                    } else {
+                                        ui.small(egui::RichText::new(format!("Hors de portée ({:.1} m > {:.1} m)", distance, self.action_vault.max_reach_distance)).color(egui::Color32::from_rgb(255, 100, 100)));
+                                    }
+                                },
+                            );
+                        }
                     }
                 }
 
@@ -7285,7 +7390,7 @@ impl eframe::App for MultiverseApp {
 
                 let solar_resp = ui.allocate_rect(solar_rect, egui::Sense::hover());
                 solar_resp.on_hover_text(format!(
-                    "Énergie cinétique solaire : {:.0}%\nLumière solaire incidente : {:.0}%{}\nLe saut et la propulsion jetpack requièrent de la charge solaire (Espace)",
+                    "Énergie cinétique solaire : {:.0}%\nLumière solaire incidente : {:.0}%{}\nLa propulsion jetpack requiert de la charge solaire (Espace en l'air)",
                     self.solar_charge * 100.0,
                     sunlight * 100.0,
                     if sunlight < 0.05 {

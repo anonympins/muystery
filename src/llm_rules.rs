@@ -38,7 +38,7 @@ Consignes :
       2) "triposr_generate" avec "image_path": "objects/obj_<nom>/vector.svg", "output_dir": "objects/obj_<nom>", "object_label": "...", "model_name": "shared_object", "resolution": 128, "iso_value": 25.0.
 6. Reconstruction depuis image existante : reprends "last_generated_image" pour "image_path" et "objects/obj_<nom>" pour "output_dir".
 7. Placement : pour "place_object", choisis impérativement une position issue de "available_placement_positions".
-8. Gestion spatiale : utilise "dig_terrain" / "fill_terrain" pour la géologie, "transform_object" et "align_objects" pour l'agencement, et "set_view_mode" ("isometric" ou "first_person") pour la caméra.
+8. Gestion spatiale : utilise "dig_terrain" / "fill_terrain" pour la géologie (exclusivement en vue perspective "first_person" et à proximité immédiate du personnage), "transform_object" et "align_objects" pour l'agencement, et "set_view_mode" ("isometric" ou "first_person") pour la caméra.
 9. Suppression : émets "delete_instance" (avec "model_name" et "instance_id") ou "delete_model" (avec "model_name").
 10. Arrêt : émets "stop_action" dès que l'utilisateur demande d'interrompre ou annuler.
 11. Ne génère aucun texte ni commentaire hors du JSON ou XML."#;
